@@ -1,0 +1,27 @@
+[Unit]
+Description=Enxame Controller (SelfStream Hub Mesh Download Orchestrator)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=enxame
+Group=enxame
+Environment=ENXAME_LISTEN_ADDR=127.0.0.1:4640
+Environment=ENXAME_DATA_DIR=/var/lib/enxame
+Environment=ENXAME_TAILSCALE_PORT=8640
+EnvironmentFile=-/etc/enxame/server.env
+ExecStart=/usr/local/bin/enxame-server
+StateDirectory=enxame
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

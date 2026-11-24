@@ -1,0 +1,32 @@
+[Unit]
+Description=Enxame Node Agent (SelfStream Hub Distributed Download Worker)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=enxame
+Group=enxame
+Environment=ENXAME_NODE_LISTEN_ADDR=127.0.0.1:4641
+Environment=ENXAME_NODE_DATA_DIR=/var/lib/enxame-node
+Environment=ENXAME_NODE_DOWNLOAD_DIR=/srv/suite-data/enxame/downloads
+Environment=ENXAME_NODE_TEMP_DIR=/srv/suite-data/enxame/tmp
+Environment=ENXAME_SUITE_DATA_ROOT=/srv/suite-data
+Environment=ENXAME_NODE_ENGINE=native
+EnvironmentFile=-/etc/enxame/node.env
+ExecStart=/usr/local/bin/enxame-node
+StateDirectory=enxame-node
+StateDirectoryMode=0700
+# Ajuste ReadWritePaths para incluir seu SUITE_DATA_ROOT / montagens SMB/NFS
+ReadWritePaths=/srv/suite-data
+UMask=0027
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,19 @@
+# Go binaries & coverage
+/bin/
+*.exe
+*.out
+coverage.txt
+
+# Local runtime state & secrets
+.env
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+devices.json
+controller.json
+/data/
+/downloads/
+
+# Web dependencies (built dist is committed for go:embed single-binary builds)
+web/node_modules/
+.DS_Store

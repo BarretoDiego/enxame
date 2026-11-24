@@ -1,0 +1,7 @@
+.git
+web/node_modules
+bin
+data
+downloads
+*.sqlite
+.env

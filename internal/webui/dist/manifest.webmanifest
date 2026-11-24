@@ -1,0 +1,16 @@
+{
+  "name": "Enxame — SelfStream Hub",
+  "short_name": "Enxame",
+  "description": "Cliente de torrent e gerenciador de downloads distribuído na malha Tailscale/Headscale",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f1217",
+  "theme_color": "#0f1217",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

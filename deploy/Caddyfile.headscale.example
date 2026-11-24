@@ -1,0 +1,23 @@
+# Exemplo de Caddyfile para Modo Full Self-Hosted (Headscale + Caddy)
+# Substitua as variáveis de ambiente pelo FQDN dinâmico do seu MagicDNSSuffix.
+{
+	auto_https disable_redirects
+}
+
+# Controlador (enxame-server)
+{$ENXAME_FQDN}:{$ENXAME_HTTPS_PORT:8640} {
+	bind {$HEADSCALE_MESH_IP}
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+	reverse_proxy 127.0.0.1:4640
+}
+
+# Agente de nó (enxame-node — nunca expor para group:friends)
+{$ENXAME_FQDN}:{$ENXAME_NODE_HTTPS_PORT:8641} {
+	bind {$HEADSCALE_MESH_IP}
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+	reverse_proxy 127.0.0.1:4641
+}

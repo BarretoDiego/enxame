@@ -1,0 +1,14 @@
+{
+  "slug": "enxame",
+  "displayName": "Enxame",
+  "tagline": "Cliente de torrent e gerenciador de downloads distribuído na malha Tailscale/Headscale",
+  "scheme": "enxame",
+  "bundleId": "org.selfstream.enxame",
+  "version": "0.1.0",
+  "license": "AGPL-3.0-or-later",
+  "repository": "https://github.com/BarretoDiego/enxame",
+  "controllerTailscalePort": 8640,
+  "controllerLocalPort": 4640,
+  "nodeTailscalePort": 8641,
+  "nodeLocalPort": 4641
+}
