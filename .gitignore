@@ -21,5 +21,7 @@ desktop/src-tauri/target/
 mobile/node_modules/
 mobile/.expo/
 mobile/dist/
+mobile/android/
+mobile/ios/
 rust/target/
 .DS_Store
