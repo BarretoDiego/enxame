@@ -74,7 +74,7 @@ func ruleMatches(r Rule, in RuleMatchInput, category, ext string) bool {
 
 	if mc := strings.ToLower(strings.TrimSpace(r.MatchCategory)); mc != "" {
 		hasCriterion = true
-		if category != mc {
+		if !CategoryMatches(category, mc) {
 			return false
 		}
 	}

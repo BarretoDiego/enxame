@@ -14,6 +14,12 @@ controller.json
 /data/
 /downloads/
 
-# Web dependencies (built dist is committed for go:embed single-binary builds)
+# Web / Mobile / Desktop / Rust build artifacts
 web/node_modules/
+desktop/node_modules/
+desktop/src-tauri/target/
+mobile/node_modules/
+mobile/.expo/
+mobile/dist/
+rust/target/
 .DS_Store

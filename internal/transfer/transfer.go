@@ -48,20 +48,24 @@ type DeliverResult struct {
 
 // Deliver moves/transfers SourcePath to the configured destination and verifies SHA-256 integrity.
 func Deliver(ctx context.Context, req DeliverRequest) (DeliverResult, error) {
+	srcInfo, err := os.Lstat(req.SourcePath)
+	if err != nil {
+		return DeliverResult{}, err
+	}
+	isDir := srcInfo.IsDir()
 	srcHash := strings.ToLower(strings.TrimSpace(req.ExpectedSHA256))
 	var srcSize int64
-	if srcHash == "" {
-		var err error
-		srcHash, srcSize, err = engine.HashFileSHA256(req.SourcePath)
+	if srcHash == "" || isDir {
+		computed, size, err := engine.HashPathSHA256(req.SourcePath)
 		if err != nil {
 			return DeliverResult{}, fmt.Errorf("hash source: %w", err)
 		}
-	} else {
-		st, err := os.Stat(req.SourcePath)
-		if err != nil {
-			return DeliverResult{}, err
+		if srcHash != "" && !strings.EqualFold(srcHash, computed) {
+			return DeliverResult{}, fmt.Errorf("%w: source tree changed (expected %s got %s)", ErrHashMismatch, srcHash, computed)
 		}
-		srcSize = st.Size()
+		srcHash, srcSize = computed, size
+	} else {
+		srcSize = srcInfo.Size()
 	}
 
 	filename := engine.SanitizeFilename(req.Filename)
@@ -90,7 +94,7 @@ func Deliver(ctx context.Context, req DeliverRequest) (DeliverResult, error) {
 	case domain.DestSuiteInbox:
 		// If TargetNodeURL is provided, stream over mesh to the node hosting SUITE_DATA_ROOT.
 		if strings.TrimSpace(req.TargetNodeURL) != "" {
-			return pushToNode(ctx, req, filename, srcHash, srcSize)
+			return pushAnyToNode(ctx, req, filename, srcHash, srcSize, isDir)
 		}
 		dir, err := domain.ResolveSuiteInboxPath(req.SuiteDataRoot, req.SuiteApp, req.DestSubpath)
 		if err != nil {
@@ -119,7 +123,7 @@ func Deliver(ctx context.Context, req DeliverRequest) (DeliverResult, error) {
 		if strings.TrimSpace(req.TargetNodeURL) == "" {
 			return DeliverResult{}, errors.New("node destination requires targetNodeUrl")
 		}
-		return pushToNode(ctx, req, filename, srcHash, srcSize)
+		return pushAnyToNode(ctx, req, filename, srcHash, srcSize, isDir)
 
 	case domain.DestRclone:
 		return deliverRclone(ctx, req, filename, srcHash, srcSize)
@@ -130,6 +134,9 @@ func Deliver(ctx context.Context, req DeliverRequest) (DeliverResult, error) {
 }
 
 func moveAndVerify(srcPath, dstPath, expectedHash string) (DeliverResult, error) {
+	if st, err := os.Lstat(srcPath); err == nil && st.IsDir() {
+		return moveTreeAndVerify(srcPath, dstPath, expectedHash)
+	}
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
 		return DeliverResult{}, err
 	}
@@ -165,6 +172,115 @@ func moveAndVerify(srcPath, dstPath, expectedHash string) (DeliverResult, error)
 		SHA256:    gotHash,
 		Bytes:     size,
 	}, nil
+}
+
+// moveTreeAndVerify moves a whole download directory (multi-file torrent) to dstPath.
+// It renames when possible (same filesystem) and falls back to a verified copy.
+// An existing destination is never merged into: a free " (n)" suffix is chosen.
+func moveTreeAndVerify(srcPath, dstPath, expectedHash string) (DeliverResult, error) {
+	cleanSrc := filepath.Clean(srcPath)
+	cleanDst, err := uniquePath(filepath.Clean(dstPath))
+	if err != nil {
+		return DeliverResult{}, err
+	}
+	if err := os.MkdirAll(filepath.Dir(cleanDst), 0o750); err != nil {
+		return DeliverResult{}, err
+	}
+	if err := os.Rename(cleanSrc, cleanDst); err != nil {
+		tmpDst := cleanDst + ".enxame.tmp"
+		_ = os.RemoveAll(tmpDst)
+		if err := copyTree(cleanSrc, tmpDst); err != nil {
+			_ = os.RemoveAll(tmpDst)
+			return DeliverResult{}, err
+		}
+		if err := os.Rename(tmpDst, cleanDst); err != nil {
+			_ = os.RemoveAll(tmpDst)
+			return DeliverResult{}, err
+		}
+		defer os.RemoveAll(cleanSrc)
+	}
+	gotHash, size, err := engine.HashPathSHA256(cleanDst)
+	if err != nil {
+		return DeliverResult{}, fmt.Errorf("verify destination tree: %w", err)
+	}
+	if !strings.EqualFold(gotHash, expectedHash) {
+		return DeliverResult{}, fmt.Errorf("%w: expected %s got %s", ErrHashMismatch, expectedHash, gotHash)
+	}
+	return DeliverResult{FinalPath: cleanDst, SHA256: gotHash, Bytes: size}, nil
+}
+
+func uniquePath(p string) (string, error) {
+	if _, err := os.Lstat(p); os.IsNotExist(err) {
+		return p, nil
+	}
+	for i := 2; i < 1000; i++ {
+		cand := fmt.Sprintf("%s (%d)", p, i)
+		if _, err := os.Lstat(cand); os.IsNotExist(err) {
+			return cand, nil
+		}
+	}
+	return "", fmt.Errorf("no free destination name for %s", p)
+}
+
+func copyTree(src, dst string) error {
+	files, err := engine.ListTreeFiles(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dst, 0o750); err != nil {
+		return err
+	}
+	for _, rel := range files {
+		from := filepath.Join(src, filepath.FromSlash(rel))
+		to := filepath.Join(dst, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(to), 0o750); err != nil {
+			return err
+		}
+		if err := copyFile(from, to); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pushAnyToNode streams a file, or every file of a directory tree, to a peer node.
+// Each file is verified by the receiver; the tree keeps its layout under
+// <destSubpath>/<dirname>/.
+func pushAnyToNode(ctx context.Context, req DeliverRequest, filename, srcHash string, srcSize int64, isDir bool) (DeliverResult, error) {
+	if !isDir {
+		return pushToNode(ctx, req, filename, srcHash, srcSize)
+	}
+	files, err := engine.ListTreeFiles(req.SourcePath)
+	if err != nil {
+		return DeliverResult{}, err
+	}
+	if len(files) == 0 {
+		return DeliverResult{}, errors.New("download directory is empty")
+	}
+	baseSub := strings.Trim(filepath.ToSlash(filepath.Join(req.DestSubpath, filename)), "/")
+	var root string
+	for _, rel := range files {
+		fileReq := req
+		fileReq.SourcePath = filepath.Join(req.SourcePath, filepath.FromSlash(rel))
+		relDir := filepath.ToSlash(filepath.Dir(rel))
+		fileReq.DestSubpath = baseSub
+		if relDir != "." {
+			fileReq.DestSubpath = baseSub + "/" + relDir
+		}
+		digest, size, err := engine.HashFileSHA256(fileReq.SourcePath)
+		if err != nil {
+			return DeliverResult{}, err
+		}
+		res, err := pushToNode(ctx, fileReq, engine.SanitizeFilename(filepath.Base(rel)), digest, size)
+		if err != nil {
+			return DeliverResult{}, fmt.Errorf("%s: %w", rel, err)
+		}
+		if root == "" {
+			root = strings.TrimSuffix(filepath.ToSlash(res.FinalPath), "/"+rel)
+		}
+	}
+	_ = os.RemoveAll(req.SourcePath)
+	return DeliverResult{FinalPath: root, SHA256: srcHash, Bytes: srcSize}, nil
 }
 
 func copyFile(src, dst string) error {
@@ -262,10 +378,14 @@ func deliverRclone(ctx context.Context, req DeliverRequest, filename, srcHash st
 	}
 	targetPath += "/" + filename
 
-	cmd := exec.CommandContext(ctx, bin, "copyto", "--checksum", "--", req.SourcePath, targetPath)
+	verb := "copyto"
+	if st, err := os.Stat(req.SourcePath); err == nil && st.IsDir() {
+		verb = "copy"
+	}
+	cmd := exec.CommandContext(ctx, bin, verb, "--checksum", "--", req.SourcePath, targetPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return DeliverResult{}, fmt.Errorf("rclone copyto failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		return DeliverResult{}, fmt.Errorf("rclone %s failed: %w (%s)", verb, err, strings.TrimSpace(string(out)))
 	}
 	return DeliverResult{
 		FinalPath: targetPath,

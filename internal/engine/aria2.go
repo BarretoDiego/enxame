@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/selfstream-hub/enxame/internal/domain"
@@ -120,9 +122,15 @@ func (a *Aria2Engine) SetGlobalLimits(ctx context.Context, maxDownBps, maxUpBps 
 }
 
 // Download submits a URI or .torrent to aria2 and polls progress until completion or cancellation.
+//
+// Magnets (and .torrent URLs) first run a metadata GID; aria2 then spawns the real
+// download, exposed through "followedBy", which is followed transparently.
+// Seeding is disabled (seed-time=0) unless MaxSeedRatio > 0, because the payload
+// is moved to its destination right after completion.
 func (a *Aria2Engine) Download(ctx context.Context, req DownloadRequest, onProgress ProgressFunc) (DownloadResult, error) {
 	opts := map[string]string{
-		"dir": req.WorkDir,
+		"dir":            req.WorkDir,
+		"follow-torrent": "true",
 	}
 	if req.Name != "" && req.SourceType == domain.SourceHTTP {
 		opts["out"] = SanitizeFilename(req.Name)
@@ -133,8 +141,11 @@ func (a *Aria2Engine) Download(ctx context.Context, req DownloadRequest, onProgr
 	if req.MaxUpBps > 0 {
 		opts["max-upload-limit"] = strconv.FormatInt(req.MaxUpBps, 10)
 	}
-	if req.MaxSeedRatio >= 0 {
+	if req.MaxSeedRatio > 0 {
 		opts["seed-ratio"] = fmt.Sprintf("%.2f", req.MaxSeedRatio)
+	} else {
+		// aria2 treats seed-ratio=0 as "seed forever"; seed-time=0 stops at 100%.
+		opts["seed-time"] = "0"
 	}
 
 	var rawGID json.RawMessage
@@ -160,26 +171,22 @@ func (a *Aria2Engine) Download(ctx context.Context, req DownloadRequest, onProgr
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 
+	name := req.Name
 	for {
 		rawStatus, err := a.call(ctx, "aria2.tellStatus", gid)
 		if err != nil {
+			if ctx.Err() != nil {
+				_, _ = a.call(context.Background(), "aria2.forceRemove", gid)
+				return DownloadResult{}, ctx.Err()
+			}
 			return DownloadResult{}, err
 		}
-		var st struct {
-			Status          string `json:"status"`
-			TotalLength     string `json:"totalLength"`
-			CompletedLength string `json:"completedLength"`
-			UploadLength    string `json:"uploadLength"`
-			DownloadSpeed   string `json:"downloadSpeed"`
-			UploadSpeed     string `json:"uploadSpeed"`
-			Connections     string `json:"connections"`
-			ErrorMessage    string `json:"errorMessage"`
-			Files           []struct {
-				Path string `json:"path"`
-			} `json:"files"`
-		}
+		var st aria2Status
 		if err := json.Unmarshal(rawStatus, &st); err != nil {
 			return DownloadResult{}, err
+		}
+		if name == "" && st.Bittorrent != nil && st.Bittorrent.Info != nil {
+			name = st.Bittorrent.Info.Name
 		}
 
 		total, _ := strconv.ParseInt(st.TotalLength, 10, 64)
@@ -188,49 +195,60 @@ func (a *Aria2Engine) Download(ctx context.Context, req DownloadRequest, onProgr
 		downBps, _ := strconv.ParseInt(st.DownloadSpeed, 10, 64)
 		upBps, _ := strconv.ParseInt(st.UploadSpeed, 10, 64)
 		peers, _ := strconv.Atoi(st.Connections)
-
-		prog := 0.0
-		if total > 0 {
-			prog = float64(completed) / float64(total)
-		}
+		isMetadata := st.isMetadataOnly()
 
 		if onProgress != nil {
 			state := domain.JobDownloading
-			if st.Status == "paused" {
+			switch {
+			case st.Status == "paused":
 				state = domain.JobPaused
+			case st.Seeder == "true":
+				state = domain.JobSeeding
 			}
-			onProgress(ProgressSnapshot{
-				State:           state,
-				Name:            req.Name,
-				Progress:        prog,
-				TotalBytes:      total,
-				DownloadedBytes: completed,
-				UploadedBytes:   uploaded,
-				DownloadBps:     downBps,
-				UploadBps:       upBps,
-				Peers:           peers,
-				SeedRatio:       domain.ComputeSeedRatio(completed, uploaded),
-			})
+			prog := 0.0
+			if total > 0 && !isMetadata {
+				prog = float64(completed) / float64(total)
+			}
+			snap := ProgressSnapshot{
+				State:       state,
+				Name:        name,
+				Progress:    prog,
+				DownloadBps: downBps,
+				UploadBps:   upBps,
+				Peers:       peers,
+			}
+			if !isMetadata {
+				snap.TotalBytes = total
+				snap.DownloadedBytes = completed
+				snap.UploadedBytes = uploaded
+				snap.SeedRatio = domain.ComputeSeedRatio(completed, uploaded)
+			}
+			onProgress(snap)
 		}
 
 		switch st.Status {
 		case "complete":
-			files := make([]string, 0, len(st.Files))
-			for _, f := range st.Files {
-				if f.Path != "" {
-					files = append(files, f.Path)
-				}
+			if len(st.FollowedBy) > 0 && st.FollowedBy[0] != "" {
+				_, _ = a.call(ctx, "aria2.removeDownloadResult", gid)
+				gid = st.FollowedBy[0]
+				continue
 			}
+			files := st.payloadFiles()
 			if len(files) == 0 {
 				return DownloadResult{}, errors.New("aria2 completed with no output files")
 			}
-			digest, size, err := HashFileSHA256(files[0])
+			_, _ = a.call(ctx, "aria2.removeDownloadResult", gid)
+			root := downloadRoot(req.WorkDir, files)
+			digest, size, err := HashPathSHA256(root)
 			if err != nil {
 				return DownloadResult{}, err
 			}
+			if name == "" {
+				name = filepath.Base(root)
+			}
 			return DownloadResult{
-				Name:            req.Name,
-				PrimaryPath:     files[0],
+				Name:            name,
+				PrimaryPath:     root,
 				Files:           files,
 				TotalBytes:      size,
 				DownloadedBytes: completed,
@@ -238,7 +256,8 @@ func (a *Aria2Engine) Download(ctx context.Context, req DownloadRequest, onProgr
 				SHA256:          digest,
 			}, nil
 		case "error":
-			return DownloadResult{}, fmt.Errorf("aria2 error: %s", st.ErrorMessage)
+			_, _ = a.call(ctx, "aria2.removeDownloadResult", gid)
+			return DownloadResult{}, fmt.Errorf("aria2 error %s: %s", st.ErrorCode, st.ErrorMessage)
 		case "removed":
 			return DownloadResult{}, context.Canceled
 		}
@@ -250,4 +269,70 @@ func (a *Aria2Engine) Download(ctx context.Context, req DownloadRequest, onProgr
 		case <-ticker.C:
 		}
 	}
+}
+
+type aria2Status struct {
+	Status          string   `json:"status"`
+	TotalLength     string   `json:"totalLength"`
+	CompletedLength string   `json:"completedLength"`
+	UploadLength    string   `json:"uploadLength"`
+	DownloadSpeed   string   `json:"downloadSpeed"`
+	UploadSpeed     string   `json:"uploadSpeed"`
+	Connections     string   `json:"connections"`
+	Seeder          string   `json:"seeder"`
+	ErrorCode       string   `json:"errorCode"`
+	ErrorMessage    string   `json:"errorMessage"`
+	FollowedBy      []string `json:"followedBy"`
+	Bittorrent      *struct {
+		Info *struct {
+			Name string `json:"name"`
+		} `json:"info"`
+	} `json:"bittorrent"`
+	Files []struct {
+		Path     string `json:"path"`
+		Selected string `json:"selected"`
+	} `json:"files"`
+}
+
+func (s aria2Status) isMetadataOnly() bool {
+	for _, f := range s.Files {
+		if strings.HasPrefix(f.Path, "[METADATA]") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s aria2Status) payloadFiles() []string {
+	out := make([]string, 0, len(s.Files))
+	for _, f := range s.Files {
+		if f.Path == "" || strings.HasPrefix(f.Path, "[METADATA]") || f.Selected == "false" {
+			continue
+		}
+		out = append(out, f.Path)
+	}
+	return out
+}
+
+// downloadRoot returns the single file, or the top-level directory under workDir
+// that holds every file of a multi-file torrent (e.g. an album folder).
+func downloadRoot(workDir string, files []string) string {
+	if len(files) == 1 {
+		return files[0]
+	}
+	base := filepath.Clean(workDir)
+	top := ""
+	for _, f := range files {
+		rel, err := filepath.Rel(base, filepath.Clean(f))
+		if err != nil || strings.HasPrefix(rel, "..") {
+			return base
+		}
+		first := strings.SplitN(filepath.ToSlash(rel), "/", 2)[0]
+		if top == "" {
+			top = first
+		} else if top != first {
+			return base
+		}
+	}
+	return filepath.Join(base, top)
 }

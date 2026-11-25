@@ -13,13 +13,17 @@ import {
   LogOut,
   CheckCircle2,
   QrCode,
+  Sparkles,
 } from "lucide-react";
 import {
   APP_BRAND,
   ApiClient,
   formatBytes,
+  isTauriDesktop,
+  loadNativeSession,
   loadSession,
   saveSession,
+  suiteAppLabel,
   type BandwidthSettings,
   type JobEvent,
   type JobRecord,
@@ -34,15 +38,30 @@ import { AddJobModal } from "./components/AddJobModal";
 
 type ActiveView = "queue" | "nodes" | "rules" | "settings";
 
+const RULE_PRESETS: Array<Partial<RuleRecord> & { label: string }> = [
+  { label: "Filmes → Matinê", name: "Filmes → Matinê", priority: 30, matchCategory: "filmes", destType: "suite_inbox", suiteApp: "matine" },
+  { label: "Séries → Matinê", name: "Séries → Matinê", priority: 31, matchCategory: "series", destType: "suite_inbox", suiteApp: "matine" },
+  { label: "Música → Vitrola", name: "Música → Vitrola", priority: 10, matchCategory: "musica", destType: "suite_inbox", suiteApp: "vitrola" },
+  { label: "Livros → Lume Books", name: "Livros → Lume Books", priority: 40, matchCategory: "livros", destType: "suite_inbox", suiteApp: "lume-books" },
+  { label: "Arquivos/ISOs → Baú Drive", name: "Arquivos e ISOs → Baú Drive", priority: 50, matchCategory: "arquivos", destType: "suite_inbox", suiteApp: "bau-drive" },
+];
+
 export function App() {
   const [session, setSession] = useState<SessionConfig | null>(() => {
     const saved = loadSession();
     if (saved) return saved;
-    if (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost") {
+    if (!isTauriDesktop() && (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost")) {
       return { baseUrl: window.location.origin, token: "", mode: "loopback" };
     }
     return null;
   });
+
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    loadNativeSession().then((saved) => {
+      if (saved) setSession(saved);
+    });
+  }, []);
 
   const client = useMemo(() => (session ? new ApiClient(session) : null), [session]);
 
@@ -54,6 +73,9 @@ export function App() {
   const [selectedJobId, setSelectedJobId] = useState<string>("");
   const [selectedEvents, setSelectedEvents] = useState<JobEvent[]>([]);
   const [showAddJob, setShowAddJob] = useState(false);
+  const [modalInitialUri, setModalInitialUri] = useState("");
+  const [quickUri, setQuickUri] = useState("");
+  const [quickBusy, setQuickBusy] = useState(false);
   const [filterState, setFilterState] = useState<string>("all");
   const [toast, setToast] = useState<string>("");
 
@@ -104,9 +126,28 @@ export function App() {
   }
 
   useEffect(() => {
+    function onDeepLink(ev: Event) {
+      const uri = (ev as CustomEvent<string>).detail?.trim();
+      if (!uri) return;
+      if (uri.toLowerCase().startsWith("magnet:") || uri.toLowerCase().startsWith("http")) {
+        setModalInitialUri(uri);
+        setShowAddJob(true);
+      }
+    }
+    window.addEventListener("enxame:deep-link", onDeepLink);
+    return () => window.removeEventListener("enxame:deep-link", onDeepLink);
+  }, []);
+
+  useEffect(() => {
     if (!client) return;
     refreshAll(client);
     const es = client.openEventStream();
+    if (!es) {
+      const interval = setInterval(() => {
+        void refreshAll(client);
+      }, 3000);
+      return () => clearInterval(interval);
+    }
     es.addEventListener("job.created", () => refreshAll(client));
     es.addEventListener("job.updated", (ev) => {
       try {
@@ -161,6 +202,26 @@ export function App() {
     );
   }
 
+  async function handleQuickAdd() {
+    if (!client) return;
+    const uri = quickUri.trim();
+    if (!uri) return;
+    setQuickBusy(true);
+    try {
+      const res = await client.createJob({ sourceUri: uri });
+      setQuickUri("");
+      const destLabel = res.job.destType === "suite_inbox"
+        ? `Inbox ${suiteAppLabel(res.job.suiteApp)}`
+        : res.job.destType;
+      setToast(`Adicionado: ${res.job.name} → ${destLabel}`);
+      await refreshAll(client);
+    } catch (e) {
+      setToast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setQuickBusy(false);
+    }
+  }
+
   const filteredJobs = jobs.filter((j) => {
     if (filterState === "all") return true;
     if (filterState === "active") return !["completed", "failed", "cancelled"].includes(j.state);
@@ -185,7 +246,13 @@ export function App() {
           </span>
         )}
         <div className="topbar-actions">
-          <button className="btn btn-primary" onClick={() => setShowAddJob(true)}>
+          <button
+            className="btn btn-primary"
+            onClick={() => {
+              setModalInitialUri("");
+              setShowAddJob(true);
+            }}
+          >
             <Plus size={15} /> Novo Download
           </button>
           <button className="btn" onClick={() => refreshAll(client)} title="Atualizar">
@@ -251,7 +318,7 @@ export function App() {
             <span className="mono">{nodes.filter((n) => n.status === "online").length} online</span>
           </div>
           <div className="muted">Espaço livre somado: <span className="mono">{formatBytes(totalFreeBytes)}</span></div>
-          <div className="muted">Sessão: <span className="mono">{session.mode}</span></div>
+          <div className="muted">Sessão: <span className="mono">{isTauriDesktop() ? "desktop" : session.mode}</span></div>
         </div>
       </aside>
 
@@ -262,10 +329,29 @@ export function App() {
               <h2>Fila de Downloads</h2>
               <span className="muted">{filteredJobs.length} item(ns)</span>
             </div>
+            <div className="quick-add-bar">
+              <Sparkles size={15} color="var(--accent)" />
+              <input
+                className="input mono"
+                placeholder="Cole um magnet, link HTTP ou vídeo e aperte Enter (tudo preenchido automaticamente)…"
+                value={quickUri}
+                onChange={(e) => setQuickUri(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !quickBusy) void handleQuickAdd();
+                }}
+              />
+              <button
+                className="btn btn-primary"
+                disabled={quickBusy || !quickUri.trim()}
+                onClick={handleQuickAdd}
+              >
+                <Download size={14} /> {quickBusy ? "Enviando…" : "Baixar"}
+              </button>
+            </div>
             <div className="scroll-list">
               {filteredJobs.length === 0 && (
                 <div className="empty-state">
-                  Nenhum download na fila. Clique em <strong>Novo Download</strong> para delegar um magnet, .torrent ou link HTTP para a malha.
+                  Nenhum download na fila. Cole um magnet ou URL acima — tipo, nome, categoria, regra de destino e nó são preenchidos automaticamente.
                 </div>
               )}
               {filteredJobs.map((job) => {
@@ -295,7 +381,9 @@ export function App() {
                       {job.downloadBps > 0 && <span>↓ {formatBytes(job.downloadBps)}/s</span>}
                       {job.uploadBps > 0 && <span>↑ {formatBytes(job.uploadBps)}/s</span>}
                       {job.assignedNodeId && <span>nó: {nodeNameMap.get(job.assignedNodeId) || job.assignedNodeId}</span>}
-                      <span>destino: {job.destType === "suite_inbox" ? `inbox:${job.suiteApp}` : job.destType}</span>
+                      <span>
+                        destino: {job.destType === "suite_inbox" ? `inbox:${suiteAppLabel(job.suiteApp)}` : job.destType}
+                      </span>
                     </div>
                     <div className="row" onClick={(e) => e.stopPropagation()}>
                       {job.state === "downloading" && (
@@ -330,39 +418,42 @@ export function App() {
               <h2>Nós da Malha (enxame-node)</h2>
             </div>
             <div className="scroll-list">
-              <div className="card">
-                <strong>Registrar novo nó agente</strong>
-                <div className="grid-2">
-                  <input className="input" placeholder="Nome (ex.: Raspberry Pi)" value={nodeName} onChange={(e) => setNodeName(e.target.value)} />
-                  <input className="input mono" placeholder="https://rpi.<mesh>:8641" value={nodeUrl} onChange={(e) => setNodeUrl(e.target.value)} />
-                  <input className="input mono" placeholder="Token do agente (controller token)" value={nodeToken} onChange={(e) => setNodeToken(e.target.value)} />
-                  <input className="input" placeholder="Tags (ex.: arm64,low-power)" value={nodeTags} onChange={(e) => setNodeTags(e.target.value)} />
+              <details className="advanced" open={nodes.length === 0}>
+                <summary>Registrar novo nó agente</summary>
+                <div className="col" style={{ marginTop: 10, gap: 10 }}>
+                  <div className="grid-2">
+                    <input className="input" placeholder="Nome (ex.: Raspberry Pi)" value={nodeName} onChange={(e) => setNodeName(e.target.value)} />
+                    <input className="input mono" placeholder="https://rpi.<mesh>:8641" value={nodeUrl} onChange={(e) => setNodeUrl(e.target.value)} />
+                    <input className="input mono" placeholder="Token do agente (controller token)" value={nodeToken} onChange={(e) => setNodeToken(e.target.value)} />
+                    <input className="input" placeholder="Tags (ex.: arm64,low-power)" value={nodeTags} onChange={(e) => setNodeTags(e.target.value)} />
+                  </div>
+                  <div className="row">
+                    <button
+                      className="btn btn-primary btn-sm"
+                      onClick={async () => {
+                        try {
+                          const inferredName = nodeName.trim() || new URL(nodeUrl).hostname.split(".")[0] || "node";
+                          const res = await client.registerNode({
+                            name: inferredName,
+                            baseUrl: nodeUrl,
+                            agentToken: nodeToken,
+                            tags: nodeTags.split(",").map((t) => t.trim()).filter(Boolean),
+                          });
+                          setLastHbToken(res.heartbeatToken);
+                          setNodeName("");
+                          setNodeToken("");
+                          refreshAll(client);
+                        } catch (e) {
+                          setToast(e instanceof Error ? e.message : String(e));
+                        }
+                      }}
+                    >
+                      Adicionar Nó
+                    </button>
+                    {lastHbToken && <span className="muted mono">Heartbeat token: {lastHbToken.slice(0, 16)}…</span>}
+                  </div>
                 </div>
-                <div className="row">
-                  <button
-                    className="btn btn-primary btn-sm"
-                    onClick={async () => {
-                      try {
-                        const res = await client.registerNode({
-                          name: nodeName,
-                          baseUrl: nodeUrl,
-                          agentToken: nodeToken,
-                          tags: nodeTags.split(",").map((t) => t.trim()).filter(Boolean),
-                        });
-                        setLastHbToken(res.heartbeatToken);
-                        setNodeName("");
-                        setNodeToken("");
-                        refreshAll(client);
-                      } catch (e) {
-                        setToast(e instanceof Error ? e.message : String(e));
-                      }
-                    }}
-                  >
-                    Adicionar Nó
-                  </button>
-                  {lastHbToken && <span className="muted mono">Heartbeat token: {lastHbToken.slice(0, 16)}…</span>}
-                </div>
-              </div>
+              </details>
 
               {nodes.map((n) => (
                 <div key={n.id} className="card">
@@ -398,53 +489,87 @@ export function App() {
             </div>
             <div className="scroll-list">
               <div className="card">
-                <strong>Nova regra automática</strong>
-                <div className="grid-2">
-                  <input className="input" placeholder="Nome da regra" value={ruleName} onChange={(e) => setRuleName(e.target.value)} />
-                  <input className="input" placeholder="Categoria (ex.: filme)" value={ruleCat} onChange={(e) => setRuleCat(e.target.value)} />
-                  <input className="input mono" placeholder="Extensões (ex.: .mkv,.mp4)" value={ruleExt} onChange={(e) => setRuleExt(e.target.value)} />
-                  <select className="select" value={ruleDest} onChange={(e) => setRuleDest(e.target.value)}>
-                    <option value="suite_inbox">Inbox de app da Suite</option>
-                    <option value="local">Pasta local do nó</option>
-                    <option value="mount">Montagem SMB/NFS</option>
-                  </select>
+                <strong>Atalhos rápidos (1 clique)</strong>
+                <div className="chip-row">
+                  {RULE_PRESETS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      className="chip"
+                      onClick={async () => {
+                        await client.createRule({
+                          name: preset.name,
+                          priority: preset.priority,
+                          enabled: true,
+                          matchCategory: preset.matchCategory,
+                          destType: preset.destType,
+                          suiteApp: preset.suiteApp,
+                        });
+                        setToast(`Regra criada: ${preset.label}`);
+                        refreshAll(client);
+                      }}
+                    >
+                      + {preset.label}
+                    </button>
+                  ))}
                 </div>
-                {ruleDest === "suite_inbox" && (
-                  <select className="select" value={ruleSuiteApp} onChange={(e) => setRuleSuiteApp(e.target.value)}>
-                    <option value="matine">Matinê (cinemateca/inbox)</option>
-                    <option value="vitrola">Vitrola (discoteca/inbox)</option>
-                    <option value="lume-books">Lume Books (biblioteca/inbox)</option>
-                    <option value="bau-drive">Baú Drive (arquivoteca/inbox)</option>
-                  </select>
-                )}
-                <button
-                  className="btn btn-primary btn-sm"
-                  style={{ width: "fit-content" }}
-                  onClick={async () => {
-                    await client.createRule({
-                      name: ruleName || "Regra",
-                      enabled: true,
-                      priority: 50,
-                      matchCategory: ruleCat,
-                      matchExt: ruleExt,
-                      destType: ruleDest,
-                      suiteApp: ruleDest === "suite_inbox" ? ruleSuiteApp : "",
-                    });
-                    setRuleName("");
-                    setRuleCat("");
-                    setRuleExt("");
-                    refreshAll(client);
-                  }}
-                >
-                  Salvar Regra
-                </button>
               </div>
+
+              <details className="advanced">
+                <summary>Criar regra personalizada</summary>
+                <div className="col" style={{ marginTop: 10, gap: 10 }}>
+                  <div className="grid-2">
+                    <input className="input" placeholder="Nome (auto se vazio)" value={ruleName} onChange={(e) => setRuleName(e.target.value)} />
+                    <input className="input" placeholder="Categoria (ex.: filmes, musica)" value={ruleCat} onChange={(e) => setRuleCat(e.target.value)} />
+                    <input className="input mono" placeholder="Extensões (ex.: .mkv,.mp4)" value={ruleExt} onChange={(e) => setRuleExt(e.target.value)} />
+                    <select className="select" value={ruleDest} onChange={(e) => setRuleDest(e.target.value)}>
+                      <option value="suite_inbox">Inbox de app da Suite</option>
+                      <option value="local">Pasta local do nó</option>
+                      <option value="mount">Montagem SMB/NFS</option>
+                    </select>
+                  </div>
+                  {ruleDest === "suite_inbox" && (
+                    <select className="select" value={ruleSuiteApp} onChange={(e) => setRuleSuiteApp(e.target.value)}>
+                      <option value="matine">Matinê (cinemateca/inbox)</option>
+                      <option value="vitrola">Vitrola (discoteca/inbox)</option>
+                      <option value="lume-books">Lume Books (biblioteca/inbox)</option>
+                      <option value="bau-drive">Baú Drive (arquivoteca/inbox)</option>
+                    </select>
+                  )}
+                  <button
+                    className="btn btn-primary btn-sm"
+                    style={{ width: "fit-content" }}
+                    onClick={async () => {
+                      const autoName =
+                        ruleName.trim() ||
+                        `${ruleCat || ruleExt || "Regra"} → ${ruleDest === "suite_inbox" ? suiteAppLabel(ruleSuiteApp) : ruleDest}`;
+                      await client.createRule({
+                        name: autoName,
+                        enabled: true,
+                        priority: 50,
+                        matchCategory: ruleCat,
+                        matchExt: ruleExt,
+                        destType: ruleDest,
+                        suiteApp: ruleDest === "suite_inbox" ? ruleSuiteApp : "",
+                      });
+                      setRuleName("");
+                      setRuleCat("");
+                      setRuleExt("");
+                      refreshAll(client);
+                    }}
+                  >
+                    Salvar Regra
+                  </button>
+                </div>
+              </details>
+
               {rules.map((r) => (
                 <div key={r.id} className="card">
                   <div className="card-top">
                     <span className="card-title">{r.name}</span>
                     <span className="pill pill-info">prio {r.priority}</span>
-                    <span className="pill">{r.destType === "suite_inbox" ? `inbox:${r.suiteApp}` : r.destType}</span>
+                    <span className="pill">
+                      {r.destType === "suite_inbox" ? `inbox:${suiteAppLabel(r.suiteApp)}` : r.destType}
+                    </span>
                     <button className="btn btn-sm btn-danger" onClick={() => client.deleteRule(r.id).then(() => refreshAll(client))}>
                       <Trash2 size={13} />
                     </button>
@@ -597,7 +722,7 @@ export function App() {
             <div className="col" style={{ fontSize: 12.5 }}>
               <div><strong>Estado:</strong> {selectedJob.state}</div>
               <div><strong>Nó:</strong> {nodeNameMap.get(selectedJob.assignedNodeId || "") || selectedJob.assignedNodeId || "—"}</div>
-              <div><strong>Destino:</strong> {selectedJob.destType}{selectedJob.suiteApp ? ` (${selectedJob.suiteApp})` : ""}</div>
+              <div><strong>Destino:</strong> {selectedJob.destType}{selectedJob.suiteApp ? ` (${suiteAppLabel(selectedJob.suiteApp)})` : ""}</div>
               {selectedJob.finalPath && <div className="mono" style={{ wordBreak: "break-all" }}><strong>Arquivo:</strong> {selectedJob.finalPath}</div>}
               {selectedJob.sha256 && (
                 <div className="row" style={{ fontSize: 11.5 }}>
@@ -624,10 +749,16 @@ export function App() {
 
       {showAddJob && (
         <AddJobModal
+          client={client}
           nodes={nodes}
+          initialUri={modalInitialUri}
           onClose={() => setShowAddJob(false)}
           onSubmit={async (payload) => {
-            await client.createJob(payload);
+            const res = await client.createJob(payload);
+            const destLabel = res.job.destType === "suite_inbox"
+              ? `Inbox ${suiteAppLabel(res.job.suiteApp)}`
+              : res.job.destType;
+            setToast(`Adicionado: ${res.job.name} → ${destLabel}`);
             await refreshAll(client);
           }}
         />

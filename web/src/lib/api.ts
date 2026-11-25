@@ -51,6 +51,23 @@ export interface JobRecord {
   updatedAt: string;
 }
 
+export interface JobInspection {
+  sourceType: "http" | "magnet" | "torrent" | "ytdlp";
+  name: string;
+  category?: string;
+  categoryAuto: boolean;
+  matchedRuleId?: string;
+  matchedRuleName?: string;
+  destType: "local" | "node" | "mount" | "rclone" | "suite_inbox";
+  suiteApp?: string;
+  destTarget?: string;
+  destSubpath?: string;
+  placementMode: "manual" | "freest" | "fanout";
+  assignedNodeId?: string;
+  assignedNodeName?: string;
+  maxSeedRatio: number;
+}
+
 export interface JobEvent {
   id: number;
   jobId: string;
@@ -114,6 +131,22 @@ export interface SessionConfig {
   mode: "paired" | "loopback";
 }
 
+interface TauriInternals {
+  invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+}
+
+export function isTauriDesktop(): boolean {
+  return typeof window !== "undefined" && Boolean((window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__);
+}
+
+export async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  if (!internals) {
+    throw new Error("Tauri runtime unavailable");
+  }
+  return internals.invoke<T>(cmd, args);
+}
+
 const STORAGE_KEY = `${brand.slug}.session.v1`;
 
 export function loadSession(): SessionConfig | null {
@@ -126,12 +159,56 @@ export function loadSession(): SessionConfig | null {
   }
 }
 
+export async function loadNativeSession(): Promise<SessionConfig | null> {
+  if (!isTauriDesktop()) return loadSession();
+  try {
+    const saved = await tauriInvoke<SessionConfig | null>("enxame_load_session");
+    if (saved && saved.baseUrl) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
+      return saved;
+    }
+  } catch {
+    // fall back to localStorage
+  }
+  return loadSession();
+}
+
 export function saveSession(s: SessionConfig | null) {
   if (!s) {
     localStorage.removeItem(STORAGE_KEY);
+    if (isTauriDesktop()) {
+      void tauriInvoke("enxame_save_session", { session: null }).catch(() => {});
+    }
     return;
   }
   localStorage.setItem(STORAGE_KEY, JSON.stringify(s));
+  if (isTauriDesktop()) {
+    void tauriInvoke("enxame_save_session", { session: s }).catch(() => {});
+  }
+}
+
+export async function smartFetchJson<T>(
+  url: string,
+  options?: { method?: string; headers?: Record<string, string>; body?: string },
+): Promise<{ ok: boolean; status: number; data: T }> {
+  if (isTauriDesktop()) {
+    const res = await tauriInvoke<{ status: number; body: string }>("enxame_http_request", {
+      url,
+      method: options?.method || "GET",
+      headers: options?.headers || {},
+      body: options?.body ?? null,
+    });
+    const parsed = res.body ? (JSON.parse(res.body) as T) : ({} as T);
+    return { ok: res.status >= 200 && res.status < 300, status: res.status, data: parsed };
+  }
+  const res = await fetch(url, {
+    method: options?.method || "GET",
+    headers: options?.headers,
+    body: options?.body,
+  });
+  const text = await res.text();
+  const parsed = text ? (JSON.parse(text) as T) : ({} as T);
+  return { ok: res.ok, status: res.status, data: parsed };
 }
 
 export class ApiClient {
@@ -150,16 +227,17 @@ export class ApiClient {
   }
 
   async request<T>(path: string, init?: RequestInit): Promise<T> {
-    const headers = this.headers(
-      init?.body ? { "Content-Type": "application/json" } : undefined,
-    );
-    const res = await fetch(this.url(path), { ...init, headers });
-    const text = await res.text();
-    const json = text ? JSON.parse(text) : {};
+    const body = typeof init?.body === "string" ? init.body : undefined;
+    const headers = this.headers(body ? { "Content-Type": "application/json" } : undefined);
+    const res = await smartFetchJson<T & { message?: string; error?: string }>(this.url(path), {
+      method: init?.method || "GET",
+      headers,
+      body,
+    });
     if (!res.ok) {
-      throw new Error(json.message || json.error || `HTTP ${res.status}`);
+      throw new Error(res.data?.message || res.data?.error || `HTTP ${res.status}`);
     }
-    return json as T;
+    return res.data as T;
   }
 
   listNodes() {
@@ -183,6 +261,12 @@ export class ApiClient {
   }
   getJob(id: string) {
     return this.request<{ job: JobRecord; events: JobEvent[]; children: JobRecord[] }>(`/v1/jobs/${id}`);
+  }
+  inspectJob(body: Record<string, unknown>) {
+    return this.request<JobInspection>("/v1/jobs/inspect", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
   }
   createJob(body: Record<string, unknown>) {
     return this.request<{ job: JobRecord; children?: JobRecord[] }>("/v1/jobs", {
@@ -256,7 +340,8 @@ export class ApiClient {
     return this.request<{ ok: boolean }>(`/v1/admin/devices/${id}`, { method: "DELETE" });
   }
 
-  openEventStream(): EventSource {
+  openEventStream(): EventSource | null {
+    if (isTauriDesktop()) return null;
     const qs = this.session.token ? `?token=${encodeURIComponent(this.session.token)}` : "";
     return new EventSource(this.url(`/v1/events/stream${qs}`));
   }
@@ -272,4 +357,19 @@ export function formatBytes(n: number): string {
     idx++;
   }
   return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+export function suiteAppLabel(slug?: string): string {
+  switch (slug) {
+    case "matine":
+      return "Matinê";
+    case "vitrola":
+      return "Vitrola";
+    case "lume-books":
+      return "Lume Books";
+    case "bau-drive":
+      return "Baú Drive";
+    default:
+      return slug || "";
+  }
 }

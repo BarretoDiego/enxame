@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { QrCode, ShieldCheck, Server } from "lucide-react";
-import { APP_BRAND, type SessionConfig } from "../lib/api";
+import { APP_BRAND, isTauriDesktop, smartFetchJson, type SessionConfig } from "../lib/api";
 import {
   computeVerificationCode,
   formatCode,
@@ -14,8 +14,12 @@ interface Props {
 
 export function PairingScreen({ onConnected }: Props) {
   const [qrUri, setQrUri] = useState("");
-  const [deviceName, setDeviceName] = useState("Navegador Web");
-  const [manualUrl, setManualUrl] = useState(window.location.origin);
+  const [deviceName, setDeviceName] = useState(() =>
+    isTauriDesktop() ? "Enxame Desktop" : "Navegador Web",
+  );
+  const [manualUrl, setManualUrl] = useState(() =>
+    isTauriDesktop() ? "http://127.0.0.1:4640" : window.location.origin,
+  );
   const [manualToken, setManualToken] = useState("");
   const [status, setStatus] = useState("");
   const [code, setCode] = useState("");
@@ -23,7 +27,8 @@ export function PairingScreen({ onConnected }: Props) {
   const [busy, setBusy] = useState(false);
 
   const isLoopback =
-    window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost";
+    !isTauriDesktop() &&
+    (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost");
 
   async function startPairing() {
     setError("");
@@ -35,35 +40,40 @@ export function PairingScreen({ onConnected }: Props) {
       const nonce = generateNonceHex();
       const expectedCode = await computeVerificationCode(parsed.pair, nonce);
 
-      const claimRes = await fetch(`${baseUrl}/v1/pair/claim`, {
+      const claimRes = await smartFetchJson<{
+        requestId: string;
+        code: string;
+        message?: string;
+        error?: string;
+      }>(`${baseUrl}/v1/pair/claim`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           secret: parsed.pair,
-          device: deviceName || "Web Client",
-          platform: "web",
+          device: deviceName || (isTauriDesktop() ? "Enxame Desktop" : "Web Client"),
+          platform: isTauriDesktop() ? "desktop" : "web",
           nonce,
         }),
       });
-      const claimJson = await claimRes.json();
       if (!claimRes.ok) {
-        throw new Error(claimJson.message || claimJson.error || `HTTP ${claimRes.status}`);
+        throw new Error(claimRes.data.message || claimRes.data.error || `HTTP ${claimRes.status}`);
       }
-      if (claimJson.code !== expectedCode) {
+      if (claimRes.data.code !== expectedCode) {
         throw new Error("Código de confirmação HMAC-SHA256 divergente! Conexão abortada.");
       }
 
-      setCode(claimJson.code);
+      setCode(claimRes.data.code);
       setStatus(`Aguardando aprovação em "${parsed.name}"…`);
 
       for (let i = 0; i < 80; i++) {
         await new Promise((r) => setTimeout(r, 1500));
-        const pollRes = await fetch(`${baseUrl}/v1/pair/claim/${claimJson.requestId}`, {
-          headers: { "X-Pair-Secret": parsed.pair },
-        });
-        const poll = await pollRes.json();
+        const pollRes = await smartFetchJson<{ status: string; token?: string }>(
+          `${baseUrl}/v1/pair/claim/${claimRes.data.requestId}`,
+          { headers: { "X-Pair-Secret": parsed.pair } },
+        );
+        const poll = pollRes.data;
         if (poll.status === "approved" && poll.token) {
-          await fetch(`${baseUrl}/v1/pair/claim/${claimJson.requestId}/ack`, {
+          await smartFetchJson(`${baseUrl}/v1/pair/claim/${claimRes.data.requestId}/ack`, {
             method: "POST",
             headers: { "X-Pair-Secret": parsed.pair },
           });

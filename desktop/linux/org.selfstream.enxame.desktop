@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Enxame
+Comment=Cliente de torrent e gerenciador de downloads distribuído (SelfStream Hub)
+Exec=enxame-desktop %u
+Icon=org.selfstream.enxame
+Terminal=false
+Type=Application
+Categories=Network;FileTransfer;P2P;
+MimeType=x-scheme-handler/enxame;x-scheme-handler/magnet;application/x-bittorrent;
+StartupWMClass=enxame-desktop

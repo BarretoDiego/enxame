@@ -1,0 +1,27 @@
+[Unit]
+Description=aria2 RPC daemon for Enxame Node (DHT/PEX/UDP trackers)
+After=network-online.target
+Wants=network-online.target
+Before=enxame-node.service
+
+[Service]
+Type=simple
+User=enxame
+Group=enxame
+# /etc/enxame/aria2.conf (0600) holds rpc-secret and the download/temp paths.
+ExecStart=/usr/bin/aria2c --conf-path=/etc/enxame/aria2.conf
+StateDirectory=enxame-aria2
+StateDirectoryMode=0700
+# Ajuste para incluir o ENXAME_NODE_TEMP_DIR do seu nó
+ReadWritePaths=/srv/suite-data
+UMask=0027
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,18 @@
+[package]
+name = "enxame-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared Rust SDK, Pairing v2 HMAC-SHA256, and session store for Enxame clients and MCP server"
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.3"
+hex = "0.4"
+hmac = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+url = "2"

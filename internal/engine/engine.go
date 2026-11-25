@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -158,6 +160,68 @@ func HashFileSHA256(path string) (string, int64, error) {
 		return "", 0, err
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// HashPathSHA256 hashes a file, or a directory tree as a deterministic manifest.
+//
+// For a directory, every regular file is hashed individually and the digest is
+// SHA-256 over sorted lines "<slash-relpath>\x00<size>\x00<sha256>\n". The
+// returned size is the sum of all file sizes. Symlinks are rejected so a
+// download can never smuggle a link pointing outside its tree.
+func HashPathSHA256(path string) (string, int64, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return "", 0, err
+	}
+	if !st.IsDir() {
+		if !st.Mode().IsRegular() {
+			return "", 0, fmt.Errorf("not a regular file: %s", path)
+		}
+		return HashFileSHA256(path)
+	}
+	entries, err := ListTreeFiles(path)
+	if err != nil {
+		return "", 0, err
+	}
+	manifest := sha256.New()
+	var total int64
+	for _, rel := range entries {
+		digest, size, err := HashFileSHA256(filepath.Join(path, filepath.FromSlash(rel)))
+		if err != nil {
+			return "", 0, err
+		}
+		total += size
+		fmt.Fprintf(manifest, "%s\x00%d\x00%s\n", rel, size, digest)
+	}
+	return hex.EncodeToString(manifest.Sum(nil)), total, nil
+}
+
+// ListTreeFiles returns the sorted slash-separated relative paths of every
+// regular file below root. Symlinks and special files are an error.
+func ListTreeFiles(root string) ([]string, error) {
+	var out []string
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("unsupported non-regular file in download tree: %s", p)
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		out = append(out, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 // CleanupTempFiles removes stale temporary files (.part, .enxame.tmp) older than maxAge.

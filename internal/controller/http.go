@@ -119,6 +119,7 @@ func (c *Controller) buildAPIRouter() http.Handler {
 
 		// Jobs & Queue
 		auth.Get("/v1/jobs", c.handleListJobs)
+		auth.Post("/v1/jobs/inspect", c.handleInspectJob)
 		auth.Post("/v1/jobs", c.handleCreateJob)
 		auth.Get("/v1/jobs/{jobID}", c.handleGetJob)
 		auth.Post("/v1/jobs/{jobID}/pause", c.handlePauseJob)
@@ -263,6 +264,20 @@ func (c *Controller) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+}
+
+func (c *Controller) handleInspectJob(w http.ResponseWriter, r *http.Request) {
+	var req CreateJobRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json", "message": err.Error()})
+		return
+	}
+	ins, err := c.InspectJob(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "inspect_failed", "message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, ins)
 }
 
 func (c *Controller) handleCreateJob(w http.ResponseWriter, r *http.Request) {

@@ -238,7 +238,7 @@ func (e *NativeEngine) downloadTorrent(ctx context.Context, req DownloadRequest,
 			}
 			files = append(files, dst)
 		}
-		primaryPath = files[0]
+		primaryPath = baseDir
 	}
 
 	// Optional post-download seeding if MaxSeedRatio > 0 and trackers exist
@@ -287,7 +287,7 @@ func (e *NativeEngine) downloadTorrent(ctx context.Context, req DownloadRequest,
 		}
 	}
 
-	digest, size, err := HashFileSHA256(primaryPath)
+	digest, size, err := HashPathSHA256(primaryPath)
 	if err != nil {
 		return DownloadResult{}, err
 	}

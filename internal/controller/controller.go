@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path"
 	"strings"
 	"sync"
 	"time"
@@ -356,11 +355,147 @@ func applyCapacity(node *domain.Node, capSnap domain.NodeCapacity, now time.Time
 	node.LastSeenAt = now
 }
 
+// JobInspection previews all auto-filled fields, matching routing rule, and predicted target node.
+type JobInspection struct {
+	SourceType       domain.SourceType      `json:"sourceType"`
+	Name             string                 `json:"name"`
+	Category         string                 `json:"category,omitempty"`
+	CategoryAuto     bool                   `json:"categoryAuto"`
+	MatchedRuleID    string                 `json:"matchedRuleId,omitempty"`
+	MatchedRuleName  string                 `json:"matchedRuleName,omitempty"`
+	DestType         domain.DestinationType `json:"destType"`
+	SuiteApp         string                 `json:"suiteApp,omitempty"`
+	DestTarget       string                 `json:"destTarget,omitempty"`
+	DestSubpath      string                 `json:"destSubpath,omitempty"`
+	PlacementMode    domain.PlacementMode   `json:"placementMode"`
+	AssignedNodeID   string                 `json:"assignedNodeId,omitempty"`
+	AssignedNodeName string                 `json:"assignedNodeName,omitempty"`
+	MaxSeedRatio     float64                `json:"maxSeedRatio"`
+}
+
+// InspectJob infers source type, display name, category, matching rule, and target node without creating a job.
+func (c *Controller) InspectJob(req CreateJobRequest) (JobInspection, error) {
+	srcType := req.SourceType
+	if srcType == "" {
+		srcType = domain.InferSourceType(req.SourceURI, req.TorrentB64)
+	}
+	if srcType == "" {
+		return JobInspection{}, errors.New("sourceUri or torrentB64 is required")
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = domain.InferJobName(req.SourceURI, req.TorrentB64, srcType)
+	}
+
+	category := strings.TrimSpace(req.Category)
+	categoryAuto := false
+	if category == "" {
+		if inferred := domain.InferCategory(name, req.SourceURI, srcType); inferred != "" {
+			category = inferred
+			categoryAuto = true
+		}
+	}
+
+	settings, err := c.store.GetSettings()
+	if err != nil {
+		return JobInspection{}, err
+	}
+	rules, err := c.store.ListRules()
+	if err != nil {
+		return JobInspection{}, err
+	}
+
+	res := domain.EvaluateRules(domain.RuleMatchInput{
+		Name:       name,
+		Category:   category,
+		SourceType: srcType,
+		SourceURI:  req.SourceURI,
+	}, rules)
+
+	placement := req.PlacementMode
+	if placement == "" && res.Matched && res.PlacementMode != "" {
+		placement = res.PlacementMode
+	}
+	if placement == "" {
+		placement = domain.PlacementFreest
+	}
+
+	targetNodeID := strings.TrimSpace(req.TargetNodeID)
+	if targetNodeID == "" && res.Matched && res.TargetNodeID != "" {
+		targetNodeID = res.TargetNodeID
+	}
+
+	destType := req.DestType
+	destTarget := strings.TrimSpace(req.DestTarget)
+	destSubpath := strings.TrimSpace(req.DestSubpath)
+	suiteApp := strings.TrimSpace(req.SuiteApp)
+
+	if destType == "" {
+		if res.Matched && res.DestType != "" {
+			destType = res.DestType
+			if destTarget == "" {
+				destTarget = res.DestTarget
+			}
+			if destSubpath == "" {
+				destSubpath = res.DestSubpath
+			}
+			if suiteApp == "" {
+				suiteApp = res.SuiteApp
+			}
+		} else {
+			destType = domain.DestinationType(settings.DefaultDestType)
+			if destType == "" {
+				destType = domain.DestLocal
+			}
+		}
+	}
+
+	maxSeedRatio := settings.DefaultSeedRatio
+	if res.Matched && res.MaxSeedRatio > 0 {
+		maxSeedRatio = res.MaxSeedRatio
+	}
+	if req.MaxSeedRatio != nil {
+		maxSeedRatio = *req.MaxSeedRatio
+	}
+
+	ins := JobInspection{
+		SourceType:      srcType,
+		Name:            name,
+		Category:        category,
+		CategoryAuto:    categoryAuto,
+		MatchedRuleID:   res.RuleID,
+		MatchedRuleName: res.RuleName,
+		DestType:        destType,
+		SuiteApp:        suiteApp,
+		DestTarget:      destTarget,
+		DestSubpath:     destSubpath,
+		PlacementMode:   placement,
+		MaxSeedRatio:    maxSeedRatio,
+	}
+
+	if nodes, err := c.store.ListNodes(); err == nil {
+		if selected, err := domain.SelectNodes(domain.PlacementRequest{
+			Mode:           placement,
+			TargetNodeID:   targetNodeID,
+			TargetNodeIDs:  req.TargetNodeIDs,
+			EstimatedBytes: req.EstimatedBytes,
+			SafetyMarginB:  settings.DiskSafetyMarginB,
+			RequiredTag:    req.RequiredTag,
+		}, nodes); err == nil && len(selected) > 0 {
+			ins.AssignedNodeID = selected[0].ID
+			ins.AssignedNodeName = selected[0].Name
+		}
+	}
+
+	return ins, nil
+}
+
 // CreateJob applies routing rules, selects target node(s), stores the job(s), and dispatches to agents.
 func (c *Controller) CreateJob(ctx context.Context, req CreateJobRequest) (domain.Job, []domain.Job, error) {
 	srcType := req.SourceType
 	if srcType == "" {
-		srcType = inferSourceType(req.SourceURI, req.TorrentB64)
+		srcType = domain.InferSourceType(req.SourceURI, req.TorrentB64)
 	}
 	if srcType == "" {
 		return domain.Job{}, nil, errors.New("sourceUri or torrentB64 is required")
@@ -371,7 +506,12 @@ func (c *Controller) CreateJob(ctx context.Context, req CreateJobRequest) (domai
 
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		name = inferJobName(req.SourceURI, srcType)
+		name = domain.InferJobName(req.SourceURI, req.TorrentB64, srcType)
+	}
+
+	category := strings.TrimSpace(req.Category)
+	if category == "" {
+		category = domain.InferCategory(name, req.SourceURI, srcType)
 	}
 
 	settings, err := c.store.GetSettings()
@@ -385,7 +525,7 @@ func (c *Controller) CreateJob(ctx context.Context, req CreateJobRequest) (domai
 
 	res := domain.EvaluateRules(domain.RuleMatchInput{
 		Name:       name,
-		Category:   req.Category,
+		Category:   category,
 		SourceType: srcType,
 		SourceURI:  req.SourceURI,
 	}, rules)
@@ -461,7 +601,7 @@ func (c *Controller) CreateJob(ctx context.Context, req CreateJobRequest) (domai
 		SourceURI:      strings.TrimSpace(req.SourceURI),
 		TorrentB64:     req.TorrentB64,
 		Name:           name,
-		Category:       strings.TrimSpace(req.Category),
+		Category:       category,
 		PlacementMode:  placement,
 		TargetNodeID:   targetNodeID,
 		TargetNodeIDs:  req.TargetNodeIDs,
@@ -976,41 +1116,6 @@ func (c *Controller) seedDemoData() {
 		UpdatedAt:       completedAt,
 		CompletedAt:     &completedAt,
 	})
-}
-
-func inferSourceType(uri, torrentB64 string) domain.SourceType {
-	if strings.TrimSpace(torrentB64) != "" {
-		return domain.SourceTorrent
-	}
-	lower := strings.ToLower(strings.TrimSpace(uri))
-	switch {
-	case strings.HasPrefix(lower, "magnet:"):
-		return domain.SourceMagnet
-	case strings.HasSuffix(lower, ".torrent"):
-		return domain.SourceTorrent
-	case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"):
-		return domain.SourceHTTP
-	default:
-		return ""
-	}
-}
-
-func inferJobName(rawURI string, srcType domain.SourceType) string {
-	if srcType == domain.SourceMagnet {
-		if u, err := url.Parse(rawURI); err == nil {
-			if dn := strings.TrimSpace(u.Query().Get("dn")); dn != "" {
-				return dn
-			}
-		}
-		return "magnet-download"
-	}
-	if u, err := url.Parse(rawURI); err == nil {
-		base := path.Base(u.Path)
-		if base != "" && base != "/" && base != "." {
-			return base
-		}
-	}
-	return "download"
 }
 
 func randomID(prefix string) string {

@@ -1,0 +1,209 @@
+import * as SecureStore from "expo-secure-store";
+
+export interface SessionConfig {
+  baseUrl: string;
+  token: string;
+  mode: "paired" | "loopback";
+}
+
+export interface NodeRecord {
+  id: string;
+  name: string;
+  baseUrl: string;
+  status: "online" | "offline" | "drained";
+  engine: string;
+  freeBytes: number;
+  totalBytes: number;
+  activeJobs: number;
+  maxConcurrent: number;
+  tags?: string[];
+}
+
+export interface JobRecord {
+  id: string;
+  sourceType: "http" | "magnet" | "torrent" | "ytdlp";
+  sourceUri: string;
+  name: string;
+  category?: string;
+  assignedNodeId?: string;
+  destType: string;
+  suiteApp?: string;
+  state: string;
+  progress: number;
+  totalBytes: number;
+  downloadedBytes: number;
+  downloadBps: number;
+  uploadBps: number;
+  finalPath?: string;
+  sha256?: string;
+  errorMsg?: string;
+}
+
+export interface JobInspection {
+  sourceType: "http" | "magnet" | "torrent" | "ytdlp";
+  name: string;
+  category?: string;
+  categoryAuto: boolean;
+  matchedRuleName?: string;
+  destType: string;
+  suiteApp?: string;
+  placementMode: string;
+  assignedNodeName?: string;
+}
+
+export interface RuleRecord {
+  id: string;
+  name: string;
+  priority: number;
+  enabled: boolean;
+  matchCategory?: string;
+  matchExt?: string;
+  destType: string;
+  suiteApp?: string;
+}
+
+export interface PendingClaim {
+  requestId: string;
+  device: string;
+  code: string;
+}
+
+export interface PairedDevice {
+  id: string;
+  name: string;
+  role: string;
+}
+
+const SESSION_KEY = "enxame.session.v1";
+
+export async function loadSession(): Promise<SessionConfig | null> {
+  try {
+    const raw = await SecureStore.getItemAsync(SESSION_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as SessionConfig;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveSession(session: SessionConfig | null): Promise<void> {
+  if (!session) {
+    await SecureStore.deleteItemAsync(SESSION_KEY);
+    return;
+  }
+  await SecureStore.setItemAsync(SESSION_KEY, JSON.stringify(session));
+}
+
+export class EnxameApi {
+  constructor(private session: SessionConfig) {}
+
+  private url(path: string): string {
+    return `${this.session.baseUrl.replace(/\/$/, "")}${path}`;
+  }
+
+  async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const headers: Record<string, string> = {};
+    if (this.session.token) headers["Authorization"] = `Bearer ${this.session.token}`;
+    if (init?.body) headers["Content-Type"] = "application/json";
+    const res = await fetch(this.url(path), { ...init, headers });
+    const text = await res.text();
+    const json = text ? JSON.parse(text) : {};
+    if (!res.ok) {
+      throw new Error(json.message || json.error || `HTTP ${res.status}`);
+    }
+    return json as T;
+  }
+
+  listJobs() {
+    return this.request<{ jobs: JobRecord[] }>("/v1/jobs");
+  }
+  inspectJob(body: Record<string, unknown>) {
+    return this.request<JobInspection>("/v1/jobs/inspect", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+  createJob(body: Record<string, unknown>) {
+    return this.request<{ job: JobRecord }>("/v1/jobs", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+  pauseJob(id: string) {
+    return this.request(`/v1/jobs/${id}/pause`, { method: "POST" });
+  }
+  resumeJob(id: string) {
+    return this.request(`/v1/jobs/${id}/resume`, { method: "POST" });
+  }
+  cancelJob(id: string) {
+    return this.request(`/v1/jobs/${id}/cancel`, { method: "POST" });
+  }
+  deleteJob(id: string) {
+    return this.request(`/v1/jobs/${id}`, { method: "DELETE" });
+  }
+  listNodes() {
+    return this.request<{ nodes: NodeRecord[] }>("/v1/nodes");
+  }
+  refreshNode(id: string) {
+    return this.request(`/v1/nodes/${id}/refresh`, { method: "POST" });
+  }
+  listRules() {
+    return this.request<{ rules: RuleRecord[] }>("/v1/rules");
+  }
+  createRule(body: Partial<RuleRecord>) {
+    return this.request("/v1/rules", { method: "POST", body: JSON.stringify(body) });
+  }
+  deleteRule(id: string) {
+    return this.request(`/v1/rules/${id}`, { method: "DELETE" });
+  }
+  triggerCleanup() {
+    return this.request<{ ok: boolean; nodesNotified: number }>("/v1/maintenance/cleanup", {
+      method: "POST",
+    });
+  }
+  createPairSecret() {
+    return this.request<{ secret: string; uri?: string }>("/v1/admin/pair/secret", { method: "POST" });
+  }
+  listPendingClaims() {
+    return this.request<{ pending: PendingClaim[] }>("/v1/admin/pair/pending");
+  }
+  approveClaim(id: string) {
+    return this.request(`/v1/admin/pair/approve/${id}`, {
+      method: "POST",
+      body: JSON.stringify({ role: "owner" }),
+    });
+  }
+  denyClaim(id: string) {
+    return this.request(`/v1/admin/pair/deny/${id}`, { method: "POST" });
+  }
+  listDevices() {
+    return this.request<{ devices: PairedDevice[] }>("/v1/admin/devices");
+  }
+}
+
+export function formatBytes(n: number): string {
+  if (!n || n <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let idx = 0;
+  let val = n;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+export function suiteAppLabel(slug?: string): string {
+  switch (slug) {
+    case "matine":
+      return "Matinê";
+    case "vitrola":
+      return "Vitrola";
+    case "lume-books":
+      return "Lume Books";
+    case "bau-drive":
+      return "Baú Drive";
+    default:
+      return slug || "";
+  }
+}

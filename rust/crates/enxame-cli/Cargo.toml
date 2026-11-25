@@ -1,0 +1,15 @@
+[package]
+name = "enxame-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Fast Rust CLI client for Enxame on macOS and Linux"
+
+[[bin]]
+name = "enxame"
+path = "src/main.rs"
+
+[dependencies]
+enxame-core = { path = "../enxame-core" }
+serde_json = "1"
