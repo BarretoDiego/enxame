@@ -25,6 +25,7 @@ export default {
     },
     android: {
       package: "org.selfstream.enxame",
+      edgeToEdgeEnabled: true,
       adaptiveIcon: {
         foregroundImage: "./assets/adaptive-icon.png",
         backgroundColor: "#0f1217",

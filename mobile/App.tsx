@@ -2,11 +2,11 @@ import "react-native-url-polyfill/auto";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
+  KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
   RefreshControl,
-  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
@@ -14,6 +14,7 @@ import {
   View,
 } from "react-native";
 import { StatusBar } from "expo-status-bar";
+import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import * as Clipboard from "expo-clipboard";
 import * as Linking from "expo-linking";
@@ -58,6 +59,15 @@ const RULE_PRESETS = [
 ];
 
 export default function App() {
+  return (
+    <SafeAreaProvider>
+      <EnxameApp />
+    </SafeAreaProvider>
+  );
+}
+
+function EnxameApp() {
+  const insets = useSafeAreaInsets();
   const [booting, setBooting] = useState(true);
   const [session, setSession] = useState<SessionConfig | null>(null);
   const api = useMemo(() => (session ? new EnxameApi(session) : null), [session]);
@@ -166,8 +176,12 @@ export default function App() {
   }, [api, showAdd, sourceUri, category, nameOverride, destSubpath]);
 
   async function pasteClipboard() {
-    const text = (await Clipboard.getStringAsync()).trim();
-    if (text) setSourceUri(text);
+    try {
+      const text = (await Clipboard.getStringAsync()).trim();
+      if (text) setSourceUri(text);
+    } catch {
+      // ignore clipboard restrictions
+    }
   }
 
   async function submitDownload() {
@@ -196,10 +210,10 @@ export default function App() {
 
   if (booting) {
     return (
-      <SafeAreaView style={styles.center}>
-        <StatusBar style="light" />
+      <View style={styles.center}>
+        <StatusBar style="light" translucent />
         <ActivityIndicator color="#f59e0b" />
-      </SafeAreaView>
+      </View>
     );
   }
 
@@ -216,14 +230,15 @@ export default function App() {
   }
 
   const nodeNames = new Map(nodes.map((n) => [n.id, n.name]));
+  const onlineCount = nodes.filter((n) => n.status === "online").length;
 
   return (
-    <SafeAreaView style={styles.container}>
-      <StatusBar style="light" />
-      <View style={styles.header}>
-        <View>
+    <View style={styles.container}>
+      <StatusBar style="light" translucent />
+      <View style={[styles.header, { paddingTop: Math.max(insets.top, 14) + 8 }]}>
+        <View style={{ flex: 1 }}>
           <Text style={styles.brand}>Enxame</Text>
-          <Text style={styles.subBrand}>{nodes.filter((n) => n.status === "online").length} nó(s) online</Text>
+          <Text style={styles.subBrand}>{onlineCount} nó(s) online</Text>
         </View>
         <Pressable
           style={styles.primaryBtn}
@@ -244,7 +259,7 @@ export default function App() {
 
       <ScrollView
         style={styles.body}
-        contentContainerStyle={{ padding: 14, gap: 10, paddingBottom: 32 }}
+        contentContainerStyle={styles.scrollContent}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refreshAll} tintColor="#f59e0b" />}
       >
         {tab === "queue" && (
@@ -259,26 +274,33 @@ export default function App() {
             )}
             {jobs.map((job) => {
               const pct = Math.round((job.progress || 0) * 100);
+              const badgeColor =
+                job.state === "completed" ? "#10b981" : job.state === "failed" ? "#ef4444" : "#f59e0b";
+              const badgeBg =
+                job.state === "completed"
+                  ? "rgba(16, 185, 129, 0.14)"
+                  : job.state === "failed"
+                    ? "rgba(239, 68, 68, 0.14)"
+                    : "rgba(245, 158, 11, 0.14)";
               return (
                 <View key={job.id} style={styles.card}>
-                  <View style={styles.rowBetween}>
-                    <Text style={styles.cardTitle} numberOfLines={2}>{job.name}</Text>
-                    <Text style={styles.pill}>{job.state}</Text>
+                  <View style={styles.cardHeader}>
+                    <Text style={styles.cardTitle}>{job.name}</Text>
+                    <View style={[styles.pillWrap, { backgroundColor: badgeBg }]}>
+                      <Text style={[styles.pillText, { color: badgeColor }]}>{job.state}</Text>
+                    </View>
                   </View>
                   <View style={styles.progressTrack}>
                     <View
                       style={[
                         styles.progressFill,
-                        {
-                          width: `${pct}%`,
-                          backgroundColor:
-                            job.state === "completed" ? "#10b981" : job.state === "failed" ? "#ef4444" : "#f59e0b",
-                        },
+                        { width: `${Math.min(100, Math.max(0, pct))}%`, backgroundColor: badgeColor },
                       ]}
                     />
                   </View>
                   <Text style={styles.meta}>
                     {pct}% · {formatBytes(job.downloadedBytes)} / {formatBytes(job.totalBytes)}
+                    {job.downloadBps > 0 ? ` · ↓ ${formatBytes(job.downloadBps)}/s` : ""}
                     {job.assignedNodeId ? ` · nó ${nodeNames.get(job.assignedNodeId) || job.assignedNodeId}` : ""}
                     {job.destType === "suite_inbox" ? ` · ${suiteAppLabel(job.suiteApp)}` : ` · ${job.destType}`}
                   </Text>
@@ -311,17 +333,28 @@ export default function App() {
         {tab === "nodes" &&
           nodes.map((n) => (
             <View key={n.id} style={styles.card}>
-              <View style={styles.rowBetween}>
+              <View style={styles.cardHeader}>
                 <Text style={styles.cardTitle}>{n.name}</Text>
-                <Text style={[styles.pill, { color: n.status === "online" ? "#10b981" : "#ef4444" }]}>{n.status}</Text>
+                <View
+                  style={[
+                    styles.pillWrap,
+                    { backgroundColor: n.status === "online" ? "rgba(16, 185, 129, 0.14)" : "rgba(239, 68, 68, 0.14)" },
+                  ]}
+                >
+                  <Text style={[styles.pillText, { color: n.status === "online" ? "#10b981" : "#ef4444" }]}>
+                    {n.status}
+                  </Text>
+                </View>
               </View>
               <Text style={styles.meta}>
                 motor: {n.engine} · livre: {formatBytes(n.freeBytes)} / {formatBytes(n.totalBytes)}
               </Text>
               <Text style={styles.meta}>jobs: {n.activeJobs}/{n.maxConcurrent}</Text>
-              <Pressable style={styles.smallBtn} onPress={() => api.refreshNode(n.id).then(refreshAll)}>
-                <Text style={styles.smallBtnText}>Sondar agora</Text>
-              </Pressable>
+              <View style={styles.row}>
+                <Pressable style={styles.smallBtn} onPress={() => api.refreshNode(n.id).then(refreshAll)}>
+                  <Text style={styles.smallBtnText}>Sondar agora</Text>
+                </Pressable>
+              </View>
             </View>
           ))}
 
@@ -354,10 +387,10 @@ export default function App() {
             </View>
             {rules.map((r) => (
               <View key={r.id} style={styles.card}>
-                <View style={styles.rowBetween}>
+                <View style={styles.cardHeader}>
                   <Text style={styles.cardTitle}>{r.name}</Text>
-                  <Pressable onPress={() => api.deleteRule(r.id).then(refreshAll)}>
-                    <Text style={{ color: "#ef4444", fontSize: 12 }}>Excluir</Text>
+                  <Pressable style={styles.smallBtn} onPress={() => api.deleteRule(r.id).then(refreshAll)}>
+                    <Text style={{ color: "#ef4444", fontSize: 12, fontWeight: "600" }}>Excluir</Text>
                   </Pressable>
                 </View>
                 <Text style={styles.meta}>
@@ -431,7 +464,7 @@ export default function App() {
         )}
       </ScrollView>
 
-      <View style={styles.tabBar}>
+      <View style={[styles.tabBar, { paddingBottom: Math.max(insets.bottom, 12) }]}>
         {(
           [
             ["queue", `Fila (${jobs.length})`],
@@ -439,103 +472,117 @@ export default function App() {
             ["rules", `Regras (${rules.length})`],
             ["settings", "Ajustes"],
           ] as Array<[Tab, string]>
-        ).map(([k, label]) => (
-          <Pressable key={k} style={styles.tabItem} onPress={() => setTab(k)}>
-            <Text style={[styles.tabLabel, tab === k && styles.tabLabelActive]}>{label}</Text>
-          </Pressable>
-        ))}
+        ).map(([k, label]) => {
+          const active = tab === k;
+          return (
+            <Pressable
+              key={k}
+              style={[styles.tabItem, active && styles.tabItemActive]}
+              onPress={() => setTab(k)}
+            >
+              <Text style={[styles.tabLabel, active && styles.tabLabelActive]} numberOfLines={1}>
+                {label}
+              </Text>
+            </Pressable>
+          );
+        })}
       </View>
 
       <Modal visible={showAdd} animationType="slide" transparent onRequestClose={() => setShowAdd(false)}>
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <View style={styles.rowBetween}>
-              <Text style={styles.cardTitle}>Novo Download</Text>
-              <Pressable onPress={() => setShowAdd(false)}>
-                <Text style={styles.muted}>Fechar</Text>
-              </Pressable>
-            </View>
-
-            <View style={styles.rowBetween}>
-              <Text style={styles.label}>Magnet, URL HTTP ou vídeo</Text>
-              <Pressable style={styles.smallBtn} onPress={pasteClipboard}>
-                <Text style={styles.smallBtnText}>Colar</Text>
-              </Pressable>
-            </View>
-            <TextInput
-              style={styles.input}
-              placeholder="magnet:?xt=urn:btih:... ou https://..."
-              placeholderTextColor="#64748b"
-              value={sourceUri}
-              onChangeText={setSourceUri}
-              autoCapitalize="none"
-              autoCorrect={false}
-            />
-
-            <Text style={styles.label}>Categoria (auto por padrão)</Text>
-            <View style={styles.chipWrap}>
-              {CATEGORY_CHIPS.map((c) => (
-                <Pressable
-                  key={c.id || "auto"}
-                  style={[styles.chip, category === c.id && styles.chipActive]}
-                  onPress={() => setCategory(c.id)}
-                >
-                  <Text style={[styles.chipText, category === c.id && styles.chipTextActive]}>{c.label}</Text>
+        <KeyboardAvoidingView
+          style={styles.modalBackdrop}
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
+        >
+          <View style={[styles.modalCard, { paddingBottom: Math.max(insets.bottom, 16) + 12 }]}>
+            <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 12 }}>
+              <View style={styles.rowBetween}>
+                <Text style={styles.cardTitle}>Novo Download</Text>
+                <Pressable style={styles.smallBtn} onPress={() => setShowAdd(false)}>
+                  <Text style={styles.smallBtnText}>Fechar</Text>
                 </Pressable>
-              ))}
-            </View>
-
-            {preview && (
-              <View style={styles.previewBox}>
-                <Text style={styles.previewHeader}>
-                  Preenchido automaticamente · {preview.sourceType.toUpperCase()}
-                  {preview.category ? ` · ${preview.category}` : ""}
-                </Text>
-                <Text style={styles.cardTitle} numberOfLines={2}>{preview.name}</Text>
-                <Text style={styles.meta}>
-                  destino: {preview.destType === "suite_inbox" ? `Inbox ${suiteAppLabel(preview.suiteApp)}` : preview.destType}
-                  {preview.assignedNodeName ? ` · nó ${preview.assignedNodeName}` : ""}
-                </Text>
               </View>
-            )}
 
-            <Pressable onPress={() => setShowAddAdvanced((v) => !v)}>
-              <Text style={styles.advancedToggle}>
-                {showAddAdvanced ? "▾ Ocultar Avançado" : "▸ Avançado (nome, subpasta)"}
-              </Text>
-            </Pressable>
-
-            {showAddAdvanced && (
-              <View style={{ gap: 8 }}>
-                <TextInput
-                  style={styles.input}
-                  placeholder="Nome personalizado (opcional)"
-                  placeholderTextColor="#64748b"
-                  value={nameOverride}
-                  onChangeText={setNameOverride}
-                />
-                <TextInput
-                  style={styles.input}
-                  placeholder="Subpasta de destino (opcional)"
-                  placeholderTextColor="#64748b"
-                  value={destSubpath}
-                  onChangeText={setDestSubpath}
-                  autoCapitalize="none"
-                />
+              <View style={styles.rowBetween}>
+                <Text style={styles.label}>Magnet, URL HTTP ou vídeo</Text>
+                <Pressable style={styles.smallBtn} onPress={pasteClipboard}>
+                  <Text style={styles.smallBtnText}>Colar</Text>
+                </Pressable>
               </View>
-            )}
+              <TextInput
+                style={styles.input}
+                placeholder="magnet:?xt=urn:btih:... ou https://..."
+                placeholderTextColor="#64748b"
+                value={sourceUri}
+                onChangeText={setSourceUri}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
 
-            <Pressable
-              style={[styles.primaryBtn, { alignItems: "center", opacity: submitting || !sourceUri.trim() ? 0.5 : 1 }]}
-              disabled={submitting || !sourceUri.trim()}
-              onPress={submitDownload}
-            >
-              <Text style={styles.primaryBtnText}>{submitting ? "Enviando..." : "Baixar Agora"}</Text>
-            </Pressable>
+              <Text style={styles.label}>Categoria (auto por padrão)</Text>
+              <View style={styles.chipWrap}>
+                {CATEGORY_CHIPS.map((c) => (
+                  <Pressable
+                    key={c.id || "auto"}
+                    style={[styles.chip, category === c.id && styles.chipActive]}
+                    onPress={() => setCategory(c.id)}
+                  >
+                    <Text style={[styles.chipText, category === c.id && styles.chipTextActive]}>{c.label}</Text>
+                  </Pressable>
+                ))}
+              </View>
+
+              {preview && (
+                <View style={styles.previewBox}>
+                  <Text style={styles.previewHeader}>
+                    Preenchido automaticamente · {preview.sourceType.toUpperCase()}
+                    {preview.category ? ` · ${preview.category}` : ""}
+                  </Text>
+                  <Text style={styles.cardTitle}>{preview.name}</Text>
+                  <Text style={styles.meta}>
+                    destino: {preview.destType === "suite_inbox" ? `Inbox ${suiteAppLabel(preview.suiteApp)}` : preview.destType}
+                    {preview.assignedNodeName ? ` · nó ${preview.assignedNodeName}` : ""}
+                  </Text>
+                </View>
+              )}
+
+              <Pressable onPress={() => setShowAddAdvanced((v) => !v)}>
+                <Text style={styles.advancedToggle}>
+                  {showAddAdvanced ? "▾ Ocultar Avançado" : "▸ Avançado (nome, subpasta)"}
+                </Text>
+              </Pressable>
+
+              {showAddAdvanced && (
+                <View style={{ gap: 8 }}>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="Nome personalizado (opcional)"
+                    placeholderTextColor="#64748b"
+                    value={nameOverride}
+                    onChangeText={setNameOverride}
+                  />
+                  <TextInput
+                    style={styles.input}
+                    placeholder="Subpasta de destino (opcional)"
+                    placeholderTextColor="#64748b"
+                    value={destSubpath}
+                    onChangeText={setDestSubpath}
+                    autoCapitalize="none"
+                  />
+                </View>
+              )}
+
+              <Pressable
+                style={[styles.primaryBtn, { alignItems: "center", opacity: submitting || !sourceUri.trim() ? 0.5 : 1 }]}
+                disabled={submitting || !sourceUri.trim()}
+                onPress={submitDownload}
+              >
+                <Text style={styles.primaryBtnText}>{submitting ? "Enviando..." : "Baixar Agora"}</Text>
+              </Pressable>
+            </ScrollView>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -546,6 +593,7 @@ function PairingFlow({
   initialUri: string;
   onConnected: (s: SessionConfig) => Promise<void>;
 }) {
+  const insets = useSafeAreaInsets();
   const [uri, setUri] = useState(initialUri);
   const [deviceName, setDeviceName] = useState(Platform.OS === "android" ? "Android (Enxame)" : "iOS (Enxame)");
   const [scanning, setScanning] = useState(false);
@@ -619,9 +667,17 @@ function PairingFlow({
   }
 
   return (
-    <SafeAreaView style={styles.container}>
-      <StatusBar style="light" />
-      <ScrollView contentContainerStyle={{ padding: 22, gap: 14 }}>
+    <View style={styles.container}>
+      <StatusBar style="light" translucent />
+      <ScrollView
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{
+          paddingHorizontal: 20,
+          paddingTop: Math.max(insets.top, 20) + 16,
+          paddingBottom: Math.max(insets.bottom, 20) + 24,
+          gap: 14,
+        }}
+      >
         <Text style={styles.brand}>Enxame</Text>
         <Text style={styles.muted}>
           Gerenciador de downloads e torrents distribuído na malha Tailscale/Headscale.
@@ -638,7 +694,7 @@ function PairingFlow({
                 void startPairing(data);
               }}
             />
-            <Pressable style={styles.smallBtn} onPress={() => setScanning(false)}>
+            <Pressable style={[styles.smallBtn, { alignItems: "center" }]} onPress={() => setScanning(false)}>
               <Text style={styles.smallBtnText}>Cancelar câmera</Text>
             </Pressable>
           </View>
@@ -736,7 +792,7 @@ function PairingFlow({
           </View>
         )}
       </ScrollView>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -748,51 +804,60 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 16,
-    paddingVertical: 12,
+    paddingBottom: 14,
     backgroundColor: "#161b23",
     borderBottomWidth: 1,
     borderBottomColor: "#2a3342",
+    gap: 12,
   },
-  brand: { color: "#eef2f6", fontSize: 20, fontWeight: "700" },
-  subBrand: { color: "#94a3b8", fontSize: 12 },
+  brand: { color: "#eef2f6", fontSize: 21, fontWeight: "700" },
+  subBrand: { color: "#94a3b8", fontSize: 12.5, marginTop: 2 },
   body: { flex: 1 },
+  scrollContent: { padding: 14, gap: 12, paddingBottom: 24 },
   card: {
     backgroundColor: "#161b23",
     borderColor: "#2a3342",
     borderWidth: 1,
-    borderRadius: 12,
+    borderRadius: 14,
     padding: 14,
-    gap: 8,
+    gap: 10,
   },
-  cardTitle: { color: "#eef2f6", fontSize: 15, fontWeight: "600", flexShrink: 1 },
+  cardHeader: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  cardTitle: { color: "#eef2f6", fontSize: 15, fontWeight: "600", flex: 1, lineHeight: 20 },
   text: { color: "#eef2f6", fontSize: 13.5 },
-  muted: { color: "#94a3b8", fontSize: 13 },
-  meta: { color: "#94a3b8", fontSize: 12 },
-  monoSmall: { color: "#f59e0b", fontSize: 11 },
-  label: { color: "#94a3b8", fontSize: 12, fontWeight: "600" },
-  pill: {
-    color: "#f59e0b",
-    backgroundColor: "rgba(245, 158, 11, 0.14)",
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
-    fontSize: 11,
-    overflow: "hidden",
+  muted: { color: "#94a3b8", fontSize: 13, lineHeight: 19 },
+  meta: { color: "#94a3b8", fontSize: 12.5, lineHeight: 17 },
+  monoSmall: { color: "#f59e0b", fontSize: 11.5 },
+  label: { color: "#94a3b8", fontSize: 12.5, fontWeight: "600" },
+  pillWrap: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 8,
+    alignSelf: "flex-start",
+  },
+  pillText: {
+    fontSize: 11.5,
+    fontWeight: "600",
   },
   row: { flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" },
   rowBetween: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
   progressTrack: { height: 7, backgroundColor: "#1d232e", borderRadius: 999, overflow: "hidden" },
   progressFill: { height: "100%", borderRadius: 999 },
-  primaryBtn: { backgroundColor: "#f59e0b", paddingHorizontal: 14, paddingVertical: 10, borderRadius: 10 },
+  primaryBtn: { backgroundColor: "#f59e0b", paddingHorizontal: 15, paddingVertical: 10, borderRadius: 10 },
   primaryBtnSm: { backgroundColor: "#f59e0b", paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8 },
   primaryBtnText: { color: "#111419", fontWeight: "700", fontSize: 13.5 },
   smallBtn: {
     backgroundColor: "#1d232e",
     borderColor: "#2a3342",
     borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 9,
   },
   smallBtnText: { color: "#eef2f6", fontSize: 12.5, fontWeight: "500" },
   input: {
@@ -801,17 +866,17 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 10,
     paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingVertical: 11,
     color: "#eef2f6",
-    fontSize: 13.5,
+    fontSize: 14,
   },
-  chipWrap: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  chipWrap: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   chip: {
     backgroundColor: "#1d232e",
     borderColor: "#2a3342",
     borderWidth: 1,
-    paddingHorizontal: 11,
-    paddingVertical: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
     borderRadius: 999,
   },
   chipActive: { backgroundColor: "rgba(245, 158, 11, 0.16)", borderColor: "#f59e0b" },
@@ -823,36 +888,48 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 12,
     padding: 12,
-    gap: 4,
+    gap: 6,
   },
   previewHeader: { color: "#f59e0b", fontSize: 11.5, fontWeight: "700" },
   codeDigits: { color: "#f59e0b", fontSize: 28, fontWeight: "800", letterSpacing: 4, textAlign: "center" },
   advancedToggle: { color: "#94a3b8", fontSize: 13, fontWeight: "600", paddingVertical: 4 },
-  toast: { backgroundColor: "rgba(245, 158, 11, 0.16)", paddingHorizontal: 14, paddingVertical: 8 },
+  toast: { backgroundColor: "rgba(245, 158, 11, 0.16)", paddingHorizontal: 16, paddingVertical: 9 },
   toastText: { color: "#f59e0b", fontSize: 12.5, fontWeight: "600" },
   tabBar: {
     flexDirection: "row",
     backgroundColor: "#161b23",
     borderTopWidth: 1,
     borderTopColor: "#2a3342",
-    paddingVertical: 10,
+    paddingTop: 8,
+    paddingHorizontal: 8,
+    gap: 4,
   },
-  tabItem: { flex: 1, alignItems: "center" },
+  tabItem: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 10,
+    borderRadius: 10,
+  },
+  tabItemActive: {
+    backgroundColor: "rgba(245, 158, 11, 0.14)",
+  },
   tabLabel: { color: "#94a3b8", fontSize: 12.5, fontWeight: "600" },
   tabLabelActive: { color: "#f59e0b" },
   modalBackdrop: {
     flex: 1,
-    backgroundColor: "rgba(0,0,0,0.7)",
+    backgroundColor: "rgba(0,0,0,0.72)",
     justifyContent: "flex-end",
   },
   modalCard: {
     backgroundColor: "#161b23",
-    borderTopLeftRadius: 18,
-    borderTopRightRadius: 18,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
     borderColor: "#2a3342",
     borderWidth: 1,
-    padding: 18,
-    gap: 12,
+    paddingHorizontal: 18,
+    paddingTop: 18,
+    maxHeight: "88%",
   },
   cameraBox: { height: 280, borderRadius: 12, overflow: "hidden", gap: 8 },
 });
