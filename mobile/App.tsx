@@ -15,6 +15,7 @@ import {
 } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
+import { Ionicons } from "@expo/vector-icons";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import * as Clipboard from "expo-clipboard";
 import * as Linking from "expo-linking";
@@ -231,6 +232,46 @@ function EnxameApp() {
 
   const nodeNames = new Map(nodes.map((n) => [n.id, n.name]));
   const onlineCount = nodes.filter((n) => n.status === "online").length;
+  const totalDownBps = jobs.reduce((acc, j) => acc + (j.downloadBps || 0), 0);
+  const activeJobsCount = jobs.filter((j) => !["completed", "failed", "cancelled"].includes(j.state)).length;
+
+  const navItems: Array<{
+    key: Tab;
+    label: string;
+    icon: keyof typeof Ionicons.glyphMap;
+    activeIcon: keyof typeof Ionicons.glyphMap;
+    badge?: number;
+    badgeColor?: string;
+  }> = [
+    {
+      key: "queue",
+      label: "Fila",
+      icon: "cloud-download-outline",
+      activeIcon: "cloud-download",
+      badge: activeJobsCount > 0 ? activeJobsCount : jobs.length,
+    },
+    {
+      key: "nodes",
+      label: "Nós",
+      icon: "server-outline",
+      activeIcon: "server",
+      badge: onlineCount,
+      badgeColor: onlineCount > 0 ? "#10b981" : "#64748b",
+    },
+    {
+      key: "rules",
+      label: "Regras",
+      icon: "git-branch-outline",
+      activeIcon: "git-branch",
+      badge: rules.length,
+    },
+    {
+      key: "settings",
+      label: "Ajustes",
+      icon: "settings-outline",
+      activeIcon: "settings",
+    },
+  ];
 
   return (
     <View style={styles.container}>
@@ -238,17 +279,15 @@ function EnxameApp() {
       <View style={[styles.header, { paddingTop: Math.max(insets.top, 14) + 8 }]}>
         <View style={{ flex: 1 }}>
           <Text style={styles.brand}>Enxame</Text>
-          <Text style={styles.subBrand}>{onlineCount} nó(s) online</Text>
+          <Text style={styles.subBrand}>
+            {onlineCount} nó(s) online
+            {totalDownBps > 0 ? ` · ↓ ${formatBytes(totalDownBps)}/s` : ""}
+          </Text>
         </View>
-        <Pressable
-          style={styles.primaryBtn}
-          onPress={() => {
-            setShowAdd(true);
-            void pasteClipboard();
-          }}
-        >
-          <Text style={styles.primaryBtnText}>+ Baixar</Text>
-        </Pressable>
+        <View style={styles.headerStatusPill}>
+          <View style={[styles.statusDot, { backgroundColor: onlineCount > 0 ? "#10b981" : "#ef4444" }]} />
+          <Text style={styles.headerStatusText}>{onlineCount > 0 ? "Malha ativa" : "Offline"}</Text>
+        </View>
       </View>
 
       {toast ? (
@@ -259,7 +298,7 @@ function EnxameApp() {
 
       <ScrollView
         style={styles.body}
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: Math.max(insets.bottom, 12) + 104 }]}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refreshAll} tintColor="#f59e0b" />}
       >
         {tab === "queue" && (
@@ -464,28 +503,97 @@ function EnxameApp() {
         )}
       </ScrollView>
 
-      <View style={[styles.tabBar, { paddingBottom: Math.max(insets.bottom, 12) }]}>
-        {(
-          [
-            ["queue", `Fila (${jobs.length})`],
-            ["nodes", `Nós (${nodes.length})`],
-            ["rules", `Regras (${rules.length})`],
-            ["settings", "Ajustes"],
-          ] as Array<[Tab, string]>
-        ).map(([k, label]) => {
-          const active = tab === k;
-          return (
-            <Pressable
-              key={k}
-              style={[styles.tabItem, active && styles.tabItemActive]}
-              onPress={() => setTab(k)}
-            >
-              <Text style={[styles.tabLabel, active && styles.tabLabelActive]} numberOfLines={1}>
-                {label}
-              </Text>
-            </Pressable>
-          );
-        })}
+      <View pointerEvents="box-none" style={[styles.dockWrap, { paddingBottom: Math.max(insets.bottom, 10) + 6 }]}>
+        <View style={styles.dockBar}>
+          {navItems.slice(0, 2).map((item) => {
+            const active = tab === item.key;
+            return (
+              <Pressable
+                key={item.key}
+                style={[styles.dockItem, active && styles.dockItemActive]}
+                onPress={() => setTab(item.key)}
+              >
+                <View style={styles.iconBox}>
+                  <Ionicons
+                    name={active ? item.activeIcon : item.icon}
+                    size={21}
+                    color={active ? "#f59e0b" : "#8b9ab0"}
+                  />
+                  {item.badge !== undefined && item.badge > 0 && (
+                    <View
+                      style={[
+                        styles.badge,
+                        { backgroundColor: item.badgeColor || (active ? "#f59e0b" : "#334155") },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.badgeText,
+                          { color: item.badgeColor || active ? "#0f1217" : "#e2e8f0" },
+                        ]}
+                      >
+                        {item.badge > 99 ? "99" : item.badge}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+                <Text style={[styles.dockLabel, active && styles.dockLabelActive]} numberOfLines={1}>
+                  {item.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+
+          <Pressable
+            accessibilityLabel="Novo download"
+            style={({ pressed }) => [styles.dockFab, pressed && { transform: [{ scale: 0.94 }] }]}
+            onPress={() => {
+              setShowAdd(true);
+              void pasteClipboard();
+            }}
+          >
+            <Ionicons name="add" size={26} color="#111419" />
+          </Pressable>
+
+          {navItems.slice(2).map((item) => {
+            const active = tab === item.key;
+            return (
+              <Pressable
+                key={item.key}
+                style={[styles.dockItem, active && styles.dockItemActive]}
+                onPress={() => setTab(item.key)}
+              >
+                <View style={styles.iconBox}>
+                  <Ionicons
+                    name={active ? item.activeIcon : item.icon}
+                    size={21}
+                    color={active ? "#f59e0b" : "#8b9ab0"}
+                  />
+                  {item.badge !== undefined && item.badge > 0 && (
+                    <View
+                      style={[
+                        styles.badge,
+                        { backgroundColor: active ? "#f59e0b" : "#334155" },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.badgeText,
+                          { color: active ? "#0f1217" : "#e2e8f0" },
+                        ]}
+                      >
+                        {item.badge > 99 ? "99" : item.badge}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+                <Text style={[styles.dockLabel, active && styles.dockLabelActive]} numberOfLines={1}>
+                  {item.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
       </View>
 
       <Modal visible={showAdd} animationType="slide" transparent onRequestClose={() => setShowAdd(false)}>
@@ -895,27 +1003,99 @@ const styles = StyleSheet.create({
   advancedToggle: { color: "#94a3b8", fontSize: 13, fontWeight: "600", paddingVertical: 4 },
   toast: { backgroundColor: "rgba(245, 158, 11, 0.16)", paddingHorizontal: 16, paddingVertical: 9 },
   toastText: { color: "#f59e0b", fontSize: 12.5, fontWeight: "600" },
-  tabBar: {
+  headerStatusPill: {
     flexDirection: "row",
-    backgroundColor: "#161b23",
-    borderTopWidth: 1,
-    borderTopColor: "#2a3342",
-    paddingTop: 8,
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "#1d232e",
+    borderColor: "#2a3342",
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+  },
+  statusDot: { width: 8, height: 8, borderRadius: 999 },
+  headerStatusText: { color: "#cbd5e1", fontSize: 12, fontWeight: "600" },
+  dockWrap: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
+    paddingHorizontal: 14,
+  },
+  dockBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    backgroundColor: "#171d27",
+    borderColor: "#2d3748",
+    borderWidth: 1,
+    borderRadius: 24,
     paddingHorizontal: 8,
+    paddingVertical: 7,
+    shadowColor: "#000000",
+    shadowOpacity: 0.45,
+    shadowRadius: 16,
+    shadowOffset: { width: 0, height: 8 },
+    elevation: 14,
     gap: 4,
   },
-  tabItem: {
+  dockItem: {
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
-    paddingVertical: 10,
-    borderRadius: 10,
+    paddingVertical: 6,
+    borderRadius: 16,
+    gap: 3,
   },
-  tabItemActive: {
+  dockItemActive: {
     backgroundColor: "rgba(245, 158, 11, 0.14)",
   },
-  tabLabel: { color: "#94a3b8", fontSize: 12.5, fontWeight: "600" },
-  tabLabelActive: { color: "#f59e0b" },
+  iconBox: {
+    position: "relative",
+    width: 28,
+    height: 24,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  badge: {
+    position: "absolute",
+    top: -4,
+    right: -8,
+    minWidth: 16,
+    height: 16,
+    paddingHorizontal: 4,
+    borderRadius: 999,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  badgeText: {
+    fontSize: 9.5,
+    fontWeight: "800",
+  },
+  dockLabel: {
+    color: "#8b9ab0",
+    fontSize: 10.5,
+    fontWeight: "600",
+  },
+  dockLabelActive: {
+    color: "#f59e0b",
+    fontWeight: "700",
+  },
+  dockFab: {
+    width: 48,
+    height: 48,
+    borderRadius: 18,
+    backgroundColor: "#f59e0b",
+    alignItems: "center",
+    justifyContent: "center",
+    marginHorizontal: 4,
+    shadowColor: "#f59e0b",
+    shadowOpacity: 0.35,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 8,
+  },
   modalBackdrop: {
     flex: 1,
     backgroundColor: "rgba(0,0,0,0.72)",
