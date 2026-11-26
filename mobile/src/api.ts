@@ -42,6 +42,38 @@ export interface JobRecord {
   finalPath?: string;
   sha256?: string;
   errorMsg?: string;
+  /** 1 alta, 0 normal, -1 baixa. Absent on controllers older than the priority queue. */
+  priority?: number;
+  uploadedBytes?: number;
+  maxSeedRatio?: number;
+  maxDownBps?: number;
+  maxUpBps?: number;
+  targetNodeId?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  completedAt?: string;
+}
+
+export interface JobPatch {
+  priority?: number;
+  name?: string;
+  category?: string;
+  maxDownBps?: number;
+  maxUpBps?: number;
+  maxSeedRatio?: number;
+}
+
+export interface ControllerSettings {
+  /** 0 = sem limite. Absent on controllers older than the concurrency limit. */
+  maxActiveJobs?: number;
+  [key: string]: unknown;
+}
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
 }
 
 export interface JobDetails {
@@ -125,15 +157,16 @@ export class EnxameApi {
       try {
         json = body ? JSON.parse(body) : {};
       } catch {
-        throw new Error(res.ok ? "Resposta inválida do servidor Enxame." : `HTTP ${res.status}`);
+        throw new ApiError(res.ok ? "Resposta inválida do servidor Enxame." : `HTTP ${res.status}`, res.status);
       }
       if (!res.ok) {
-        throw new Error(json?.message || json?.error || `HTTP ${res.status}`);
+        throw new ApiError(json?.message || json?.error || `HTTP ${res.status}`, res.status);
       }
       return json as T;
     } catch (error) {
-      if (controller.signal.aborted) throw new Error("O servidor demorou para responder.");
-      throw error;
+      if (controller.signal.aborted) throw new ApiError("O servidor demorou para responder.", 0);
+      if (error instanceof ApiError) throw error;
+      throw new ApiError("Não foi possível alcançar o servidor Enxame.", 0);
     } finally {
       clearTimeout(timeout);
     }
@@ -156,6 +189,19 @@ export class EnxameApi {
       method: "POST",
       body: JSON.stringify(body),
     });
+  }
+  async patchJob(id: string, body: JobPatch): Promise<JobRecord> {
+    const res = await this.request<{ job?: JobRecord } & Partial<JobRecord>>(`/v1/jobs/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+    return (res.job ?? res) as JobRecord;
+  }
+  getSettings() {
+    return this.request<ControllerSettings>("/v1/settings");
+  }
+  updateSettings(settings: ControllerSettings) {
+    return this.request<ControllerSettings>("/v1/settings", { method: "PUT", body: JSON.stringify(settings) });
   }
   pauseJob(id: string) {
     return this.request(`/v1/jobs/${id}/pause`, { method: "POST" });
