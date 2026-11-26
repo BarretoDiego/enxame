@@ -205,6 +205,7 @@ func (a *Aria2Engine) Download(ctx context.Context, req DownloadRequest, onProgr
 		rawGID, err = a.call(ctx, "aria2.addUri", []string{req.SourceURI}, opts)
 	}
 	var gid string
+	adopted := false // adopt at most once, so a real duplicate cannot loop
 	var rpcErr *rpcError
 	switch {
 	case err == nil:
@@ -216,7 +217,7 @@ func (a *Aria2Engine) Download(ctx context.Context, req DownloadRequest, onProgr
 		if !ok {
 			return DownloadResult{}, err
 		}
-		gid = existing // resume tracking the transfer aria2 kept running
+		gid, adopted = existing, true // resume tracking the transfer aria2 kept running
 	default:
 		return DownloadResult{}, err
 	}
@@ -314,6 +315,14 @@ func (a *Aria2Engine) Download(ctx context.Context, req DownloadRequest, onProgr
 			}, nil
 		case "error":
 			_, _ = a.call(ctx, "aria2.removeDownloadResult", gid)
+			// For magnets aria2 accepts the add and fails the new metadata GID with
+			// error 12 when the torrent is still registered from before a node restart.
+			if st.ErrorCode == strconv.Itoa(aria2ErrDuplicateDownload) && !adopted {
+				if existing, ok := a.findGIDInDir(ctx, req.WorkDir); ok && existing != gid {
+					gid, adopted = existing, true
+					continue
+				}
+			}
 			return DownloadResult{}, fmt.Errorf("aria2 error %s: %s", st.ErrorCode, st.ErrorMessage)
 		case "removed":
 			return DownloadResult{}, context.Canceled
