@@ -1,4 +1,4 @@
-import { useEffect, useState, type ChangeEvent, type DragEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import { X, Download, ClipboardPaste, Upload, Sparkles } from "lucide-react";
 import {
   suiteAppLabel,
@@ -51,14 +51,46 @@ export function AddJobModal({ client, nodes, initialUri = "", onClose, onSubmit 
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const dialog = useRef<HTMLDialogElement>(null);
+  const torrentRead = useRef<FileReader | null>(null);
+  const [readingTorrent, setReadingTorrent] = useState(false);
+
+  useEffect(() => {
+    const current = dialog.current;
+    current?.showModal();
+    return () => {
+      current?.close();
+      torrentRead.current?.abort();
+    };
+  }, []);
 
   function readTorrentFile(file: File) {
-    setTorrentFileName(file.name);
+    if (busy) return;
+    if (!file.name.toLowerCase().endsWith(".torrent") || file.size === 0) {
+      setError("Escolha um arquivo .torrent válido.");
+      return;
+    }
+    torrentRead.current?.abort();
+    setTorrentB64("");
+    setTorrentFileName("");
+    setReadingTorrent(true);
+    setError("");
     const reader = new FileReader();
+    torrentRead.current = reader;
     reader.onload = () => {
-      const result = typeof reader.result === "string" ? reader.result : "";
-      const b64 = result.includes(",") ? result.split(",")[1] : result;
-      setTorrentB64(b64);
+      const data = typeof reader.result === "string" ? reader.result.split(",")[1] : "";
+      if (data) {
+        setTorrentB64(data);
+        setTorrentFileName(file.name);
+        setSourceUri("");
+      } else {
+        setError("Não foi possível ler o arquivo .torrent.");
+      }
+      setReadingTorrent(false);
+    };
+    reader.onerror = () => {
+      setError("Não foi possível ler o arquivo .torrent.");
+      setReadingTorrent(false);
     };
     reader.readAsDataURL(file);
   }
@@ -66,24 +98,35 @@ export function AddJobModal({ client, nodes, initialUri = "", onClose, onSubmit 
   function handleTorrentFile(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (file) readTorrentFile(file);
+    e.target.value = "";
   }
 
   function handleDrop(e: DragEvent<HTMLDivElement>) {
     e.preventDefault();
     setDragging(false);
     const file = e.dataTransfer.files?.[0];
-    if (file && file.name.toLowerCase().endsWith(".torrent")) {
+    if (busy) return;
+    if (file) {
       readTorrentFile(file);
       return;
     }
     const text = e.dataTransfer.getData("text/plain")?.trim();
-    if (text) setSourceUri(text);
+    if (text) useSourceLink(text);
+  }
+
+  function useSourceLink(text: string) {
+    torrentRead.current?.abort();
+    setReadingTorrent(false);
+    setSourceUri(text);
+    setTorrentFileName("");
+    setTorrentB64("");
+    setError("");
   }
 
   async function pasteFromClipboard() {
     try {
       const text = (await navigator.clipboard.readText()).trim();
-      if (text) setSourceUri(text);
+      if (text) useSourceLink(text);
     } catch {
       setError("Cole manualmente com Cmd/Ctrl+V (permissão de clipboard negada).");
     }
@@ -91,6 +134,7 @@ export function AddJobModal({ client, nodes, initialUri = "", onClose, onSubmit 
 
   useEffect(() => {
     const trimmed = sourceUri.trim();
+    setPreview(null);
     if (!trimmed && !torrentB64) {
       setPreview(null);
       return;
@@ -116,7 +160,6 @@ export function AddJobModal({ client, nodes, initialUri = "", onClose, onSubmit 
         const ins = await client.inspectJob(payload);
         if (!cancelled) {
           setPreview(ins);
-          setError("");
         }
       } catch {
         if (!cancelled) setPreview(null);
@@ -142,6 +185,7 @@ export function AddJobModal({ client, nodes, initialUri = "", onClose, onSubmit 
   ]);
 
   async function submit() {
+    if (busy || readingTorrent) return;
     if (!sourceUri.trim() && !torrentB64) {
       setError("Cole um magnet, URL ou selecione um arquivo .torrent.");
       return;
@@ -173,7 +217,9 @@ export function AddJobModal({ client, nodes, initialUri = "", onClose, onSubmit 
   }
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <dialog ref={dialog} className="download-dialog" aria-labelledby="download-dialog-title"
+      onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
+      onClick={(event) => { if (!busy && event.target === event.currentTarget) onClose(); }}>
       <div
         className={`modal-card ${dragging ? "drop-active" : ""}`}
         onClick={(e) => e.stopPropagation()}
@@ -185,33 +231,36 @@ export function AddJobModal({ client, nodes, initialUri = "", onClose, onSubmit 
         onDrop={handleDrop}
       >
         <div className="row" style={{ justifyContent: "space-between" }}>
-          <strong style={{ fontSize: 16 }}>Novo Download</strong>
-          <button className="btn btn-sm" onClick={onClose}><X size={14} /></button>
+          <strong id="download-dialog-title" style={{ fontSize: 16 }}>Novo Download</strong>
+          <button className="btn btn-sm" aria-label="Fechar" disabled={busy} onClick={onClose}><X size={14} /></button>
         </div>
 
         <div className="col">
           <div className="row" style={{ justifyContent: "space-between" }}>
-            <label className="field-label">Cole um magnet, link HTTP/vídeo ou solte um .torrent</label>
+            <label className="field-label" htmlFor="download-source">Link ou arquivo .torrent</label>
             <div className="row">
-              <button type="button" className="btn btn-sm" onClick={pasteFromClipboard}>
+              <button type="button" className="btn btn-sm" disabled={busy} onClick={pasteFromClipboard}>
                 <ClipboardPaste size={13} /> Colar
               </button>
               <label className="btn btn-sm" style={{ cursor: "pointer" }}>
                 <Upload size={13} /> .torrent
-                <input type="file" accept=".torrent" onChange={handleTorrentFile} style={{ display: "none" }} />
+                <input type="file" accept=".torrent" aria-label="Selecionar arquivo .torrent" disabled={busy} onChange={handleTorrentFile} className="torrent-file" />
               </label>
             </div>
           </div>
           <input
             autoFocus
+            id="download-source"
+            disabled={busy}
             className="input mono"
             placeholder="magnet:?xt=urn:btih:... ou https://..."
             value={sourceUri}
-            onChange={(e) => setSourceUri(e.target.value)}
+            onChange={(e) => useSourceLink(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !busy) void submit();
             }}
           />
+          {readingTorrent && <span className="muted" role="status">Lendo arquivo .torrent…</span>}
           {torrentFileName && (
             <div className="row" style={{ justifyContent: "space-between" }}>
               <span className="pill pill-accent">Arquivo: {torrentFileName}</span>
@@ -239,6 +288,7 @@ export function AddJobModal({ client, nodes, initialUri = "", onClose, onSubmit 
                   key={c.id || "auto"}
                   type="button"
                   className={`chip ${active ? "active" : ""}`}
+                  aria-pressed={active}
                   onClick={() => setCategory(c.id)}
                 >
                   {c.label}
@@ -396,15 +446,15 @@ export function AddJobModal({ client, nodes, initialUri = "", onClose, onSubmit 
           </div>
         </details>
 
-        {error && <div className="pill pill-err" style={{ whiteSpace: "normal", padding: "8px 10px" }}>{error}</div>}
+        {error && <div className="pill pill-err" role="alert" style={{ whiteSpace: "normal", padding: "8px 10px" }}>{error}</div>}
 
         <div className="row" style={{ justifyContent: "flex-end" }}>
-          <button className="btn" onClick={onClose}>Cancelar</button>
-          <button className="btn btn-primary" disabled={busy || (!sourceUri.trim() && !torrentB64)} onClick={submit}>
+          <button className="btn" disabled={busy} onClick={onClose}>Cancelar</button>
+          <button className="btn btn-primary" disabled={busy || readingTorrent || (!sourceUri.trim() && !torrentB64)} onClick={submit}>
             <Download size={15} /> {busy ? "Enviando..." : "Baixar Agora"}
           </button>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }

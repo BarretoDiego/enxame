@@ -26,6 +26,8 @@ export interface JobRecord {
   name: string;
   category?: string;
   assignedNodeId?: string;
+  parentJobId?: string;
+  placementMode?: string;
   destType: string;
   suiteApp?: string;
   state: string;
@@ -34,9 +36,18 @@ export interface JobRecord {
   downloadedBytes: number;
   downloadBps: number;
   uploadBps: number;
+  peers: number;
+  seedRatio: number;
+  destSubpath?: string;
   finalPath?: string;
   sha256?: string;
   errorMsg?: string;
+}
+
+export interface JobDetails {
+  job: JobRecord;
+  events: { id: number; state: string; message: string; createdAt: string }[] | null;
+  children: JobRecord[] | null;
 }
 
 export interface JobInspection {
@@ -105,17 +116,34 @@ export class EnxameApi {
     const headers: Record<string, string> = {};
     if (this.session.token) headers["Authorization"] = `Bearer ${this.session.token}`;
     if (init?.body) headers["Content-Type"] = "application/json";
-    const res = await fetch(this.url(path), { ...init, headers });
-    const text = await res.text();
-    const json = text ? JSON.parse(text) : {};
-    if (!res.ok) {
-      throw new Error(json.message || json.error || `HTTP ${res.status}`);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20_000);
+    try {
+      const res = await fetch(this.url(path), { ...init, headers, signal: controller.signal });
+      const body = await res.text();
+      let json;
+      try {
+        json = body ? JSON.parse(body) : {};
+      } catch {
+        throw new Error(res.ok ? "Resposta inválida do servidor Enxame." : `HTTP ${res.status}`);
+      }
+      if (!res.ok) {
+        throw new Error(json?.message || json?.error || `HTTP ${res.status}`);
+      }
+      return json as T;
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error("O servidor demorou para responder.");
+      throw error;
+    } finally {
+      clearTimeout(timeout);
     }
-    return json as T;
   }
 
   listJobs() {
     return this.request<{ jobs: JobRecord[] }>("/v1/jobs");
+  }
+  getJob(id: string) {
+    return this.request<JobDetails>(`/v1/jobs/${encodeURIComponent(id)}`);
   }
   inspectJob(body: Record<string, unknown>) {
     return this.request<JobInspection>("/v1/jobs/inspect", {

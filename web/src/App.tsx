@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Download,
   Pause,
@@ -14,6 +14,10 @@ import {
   CheckCircle2,
   QrCode,
   Sparkles,
+  Search,
+  ArrowDownToLine,
+  ArrowUpFromLine,
+  X,
 } from "lucide-react";
 import {
   APP_BRAND,
@@ -37,6 +41,53 @@ import { PairingScreen } from "./components/PairingScreen";
 import { AddJobModal } from "./components/AddJobModal";
 
 type ActiveView = "queue" | "nodes" | "rules" | "settings";
+
+const JOB_STATES: Record<string, string> = {
+  queued: "Na fila", dispatching: "Preparando", downloading: "Baixando",
+  seeding: "Semeando", transferring: "Entregando", verifying: "Verificando",
+  completed: "Concluído", paused: "Pausado", failed: "Com erro", cancelled: "Cancelado",
+};
+
+const SOURCE_LABELS: Record<JobRecord["sourceType"], string> = {
+  http: "HTTP", magnet: "Magnet", torrent: "Torrent", ytdlp: "Vídeo",
+};
+
+const TERMINAL_STATES = ["completed", "failed", "cancelled"];
+const FILTERS = [
+  ["all", "Todos"], ["active", "Ativos"], ["seeding", "Semeando"],
+  ["completed", "Concluídos"], ["paused", "Pausados"], ["failed", "Com erro"],
+  ["cancelled", "Cancelados"],
+];
+
+function matchesState(job: JobRecord, filter: string) {
+  if (filter === "all") return true;
+  if (filter === "active") return ![...TERMINAL_STATES, "paused"].includes(job.state);
+  return job.state === filter;
+}
+
+function isFanoutAggregate(job: JobRecord) {
+  return job.placementMode === "fanout" && !job.parentJobId && !job.assignedNodeId;
+}
+
+function progressPercent(job: JobRecord) {
+  return Math.round(Math.min(1, Math.max(0, job.progress || 0)) * 100);
+}
+
+function eta(job: JobRecord) {
+  if (job.state !== "downloading" || job.downloadBps <= 0 || job.totalBytes <= job.downloadedBytes) return null;
+  const seconds = Math.ceil((job.totalBytes - job.downloadedBytes) / job.downloadBps);
+  if (seconds < 60) return `${seconds} s`;
+  if (seconds < 3600) return `${Math.ceil(seconds / 60)} min`;
+  return `${Math.floor(seconds / 3600)} h ${Math.floor(seconds / 60) % 60} min`;
+}
+
+function queueSort(left: JobRecord, right: JobRecord, order: string) {
+  if (order === "name") return left.name.localeCompare(right.name, "pt-BR");
+  if (order === "speed") return right.downloadBps - left.downloadBps;
+  if (order === "progress") return right.progress - left.progress;
+  return Date.parse(right.createdAt) - Date.parse(left.createdAt);
+}
+
 
 const RULE_PRESETS: Array<Partial<RuleRecord> & { label: string }> = [
   { label: "Filmes → Matinê", name: "Filmes → Matinê", priority: 30, matchCategory: "filmes", destType: "suite_inbox", suiteApp: "matine" },
@@ -71,11 +122,23 @@ export function App() {
   const [rules, setRules] = useState<RuleRecord[]>([]);
   const [settings, setSettings] = useState<BandwidthSettings | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string>("");
-  const [selectedEvents, setSelectedEvents] = useState<JobEvent[]>([]);
+  const [inspection, setInspection] = useState<{ id: string; events: JobEvent[]; children: JobRecord[] }>();
+  const [inspectionError, setInspectionError] = useState("");
+  const [query, setQuery] = useState("");
+  const [order, setOrder] = useState("recent");
+  const [pendingJobIds, setPendingJobIds] = useState<string[]>([]);
+  const [jobsLoaded, setJobsLoaded] = useState(false);
+  const [queueError, setQueueError] = useState("");
   const [showAddJob, setShowAddJob] = useState(false);
   const [modalInitialUri, setModalInitialUri] = useState("");
   const [quickUri, setQuickUri] = useState("");
   const [quickBusy, setQuickBusy] = useState(false);
+  const [batchMode, setBatchMode] = useState(false);
+  const batchUris = [...new Set(quickUri.split(/\r?\n/).map((uri) => uri.trim()).filter(Boolean))];
+  const refreshRevision = useRef(0);
+  const appliedRefreshRevision = useRef(0);
+  const activeClient = useRef(client);
+  activeClient.current = client;
   const [filterState, setFilterState] = useState<string>("all");
   const [toast, setToast] = useState<string>("");
 
@@ -99,20 +162,25 @@ export function App() {
   const [devices, setDevices] = useState<PairedDevice[]>([]);
 
   async function refreshAll(api: ApiClient) {
-    try {
-      const [j, n, r, s] = await Promise.all([
-        api.listJobs(),
-        api.listNodes(),
-        api.listRules(),
-        api.getSettings(),
-      ]);
-      setJobs(j.jobs || []);
-      setNodes(n.nodes || []);
-      setRules(r.rules || []);
-      setSettings(s);
-    } catch (e) {
-      setToast(e instanceof Error ? e.message : String(e));
+    const revision = ++refreshRevision.current;
+    const [j, n, r, limits] = await Promise.allSettled([
+      api.listJobs(),
+      api.listNodes(),
+      api.listRules(),
+      api.getSettings(),
+    ]);
+    if (revision <= appliedRefreshRevision.current || activeClient.current !== api) return;
+    appliedRefreshRevision.current = revision;
+    if (j.status === "fulfilled") {
+      setJobs(j.value.jobs || []);
+      setJobsLoaded(true);
+      setQueueError("");
+    } else {
+      setQueueError(j.reason instanceof Error ? j.reason.message : String(j.reason));
     }
+    if (n.status === "fulfilled") setNodes(n.value.nodes || []);
+    if (r.status === "fulfilled") setRules(r.value.rules || []);
+    if (limits.status === "fulfilled") setSettings(limits.value);
   }
 
   async function refreshPairingAdmin(api: ApiClient) {
@@ -140,15 +208,24 @@ export function App() {
 
   useEffect(() => {
     if (!client) return;
-    refreshAll(client);
     const es = client.openEventStream();
     if (!es) {
-      const interval = setInterval(() => {
-        void refreshAll(client);
-      }, 3000);
-      return () => clearInterval(interval);
+      let stopped = false;
+      let timer: ReturnType<typeof setTimeout>;
+      async function poll(api: ApiClient) {
+        await refreshAll(api);
+        if (!stopped) timer = setTimeout(() => void poll(api), 3000);
+      }
+      void poll(client);
+      return () => {
+        stopped = true;
+        clearTimeout(timer);
+      };
     }
+    void refreshAll(client);
+    es.addEventListener("open", () => refreshAll(client));
     es.addEventListener("job.created", () => refreshAll(client));
+    es.addEventListener("job.deleted", () => refreshAll(client));
     es.addEventListener("job.updated", (ev) => {
       try {
         const parsed = JSON.parse((ev as MessageEvent).data) as { payload: JobRecord };
@@ -180,10 +257,19 @@ export function App() {
     return () => es.close();
   }, [client]);
 
+  const selectedJob = jobs.find((job) => job.id === selectedJobId);
+  const selectedState = selectedJob?.state;
   useEffect(() => {
-    if (!client || !selectedJobId) return;
-    client.getJob(selectedJobId).then((res) => setSelectedEvents(res.events || [])).catch(() => {});
-  }, [client, selectedJobId, jobs]);
+    if (!client || !selectedJobId || !selectedState || view !== "queue") return;
+    let active = true;
+    setInspectionError("");
+    client.getJob(selectedJobId).then((details) => {
+      if (active) setInspection({ id: selectedJobId, events: details.events || [], children: details.children || [] });
+    }).catch((error: unknown) => {
+      if (active) setInspectionError(error instanceof Error ? error.message : String(error));
+    });
+    return () => { active = false; };
+  }, [client, selectedJobId, selectedState, view]);
 
   useEffect(() => {
     if (client && view === "settings") {
@@ -203,48 +289,89 @@ export function App() {
   }
 
   async function handleQuickAdd() {
-    if (!client) return;
-    const uri = quickUri.trim();
-    if (!uri) return;
+    if (!client || quickBusy || batchUris.length === 0) return;
+    const uris = batchMode ? batchUris : [quickUri.trim()];
+    const invalid = uris.findIndex((uri) => !/^(?:https?:\/\/[^\s]+|magnet:\?[^\s]+)$/i.test(uri));
+    if (invalid !== -1) {
+      setToast(`Verifique o link ${invalid + 1}. Use uma URL HTTP(S) ou um magnet.`);
+      return;
+    }
     setQuickBusy(true);
+    const failures: string[] = [];
+    let firstError = "";
+    let lastJob: JobRecord | undefined;
     try {
-      const res = await client.createJob({ sourceUri: uri });
-      setQuickUri("");
-      const destLabel = res.job.destType === "suite_inbox"
-        ? `Inbox ${suiteAppLabel(res.job.suiteApp)}`
-        : res.job.destType;
-      setToast(`Adicionado: ${res.job.name} → ${destLabel}`);
+      for (const uri of uris) {
+        if (activeClient.current !== client) return;
+        try {
+          const result = await client.createJob({ sourceUri: uri });
+          lastJob = result.job;
+        } catch (error) {
+          failures.push(uri);
+          firstError ||= error instanceof Error ? error.message : String(error);
+        }
+      }
+      if (activeClient.current !== client) return;
+      setQuickUri(failures.join("\n"));
+      const count = uris.length - failures.length;
+      if (failures.length) {
+        setToast(`${count} de ${uris.length} adicionados. Os links com falha ficaram no campo. ${firstError}`);
+      } else {
+        setToast(uris.length === 1 ? `Adicionado: ${lastJob?.name}` : `${count} downloads adicionados.`);
+        setBatchMode(false);
+      }
       await refreshAll(client);
-    } catch (e) {
-      setToast(e instanceof Error ? e.message : String(e));
     } finally {
       setQuickBusy(false);
     }
   }
 
-  const filteredJobs = jobs.filter((j) => {
-    if (filterState === "all") return true;
-    if (filterState === "active") return !["completed", "failed", "cancelled"].includes(j.state);
-    return j.state === filterState;
-  });
-
-  const selectedJob = jobs.find((j) => j.id === selectedJobId) || filteredJobs[0] || null;
   const nodeNameMap = new Map(nodes.map((n) => [n.id, n.name]));
-  const totalFreeBytes = nodes.reduce((acc, n) => acc + (n.freeBytes || 0), 0);
+  const search = query.trim().toLocaleLowerCase("pt-BR");
+  const filteredJobs = jobs.filter((job) =>
+    matchesState(job, filterState) &&
+    [job.name, job.category, SOURCE_LABELS[job.sourceType], nodeNameMap.get(job.assignedNodeId || "")]
+      .some((value) => value?.toLocaleLowerCase("pt-BR").includes(search)),
+  ).sort((left, right) => queueSort(left, right, order));
+  const onlineNodes = nodes.filter((node) => node.status === "online");
+  const totalFreeBytes = onlineNodes.reduce((acc, n) => acc + (n.freeBytes || 0), 0);
+  const transfers = jobs.reduce((totals, job) => {
+    if (isFanoutAggregate(job)) return totals;
+    return { down: totals.down + job.downloadBps, up: totals.up + job.uploadBps };
+  }, { down: 0, up: 0 });
+
+  async function changeJob(job: JobRecord, action: "pause" | "resume" | "cancel" | "delete") {
+    if (!client || pendingJobIds.includes(job.id)) return;
+    const confirmation = action === "cancel"
+      ? `Cancelar “${job.name}” e solicitar a limpeza dos temporários?`
+      : action === "delete" ? `Remover “${job.name}” do histórico?` : "";
+    if (confirmation && !window.confirm(confirmation)) return;
+    setPendingJobIds((ids) => [...ids, job.id]);
+    try {
+      switch (action) {
+        case "pause": await client.pauseJob(job.id); break;
+        case "resume": await client.resumeJob(job.id); break;
+        case "cancel": await client.cancelJob(job.id); break;
+        case "delete":
+          await client.deleteJob(job.id);
+          setSelectedJobId((id) => id === job.id ? "" : id);
+          break;
+      }
+      await refreshAll(client);
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : String(error));
+    } finally {
+      setPendingJobIds((ids) => ids.filter((id) => id !== job.id));
+    }
+  }
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${view === "queue" && selectedJob ? "has-inspector" : ""}`}>
       <header className="topbar">
         <div className="brand">
           <img src="/icon.svg" alt={APP_BRAND.displayName} width={28} height={28} />
           <span>{APP_BRAND.displayName}</span>
-          <span className="brand-badge">v{APP_BRAND.version}</span>
         </div>
-        {toast && (
-          <span className="pill pill-accent" onClick={() => setToast("")} style={{ cursor: "pointer" }}>
-            {toast}
-          </span>
-        )}
         <div className="topbar-actions">
           <button
             className="btn btn-primary"
@@ -255,7 +382,7 @@ export function App() {
           >
             <Plus size={15} /> Novo Download
           </button>
-          <button className="btn" onClick={() => refreshAll(client)} title="Atualizar">
+          <button className="btn" onClick={() => refreshAll(client)} title="Atualizar" aria-label="Atualizar">
             <RefreshCw size={15} />
           </button>
           <button
@@ -263,8 +390,19 @@ export function App() {
             onClick={() => {
               saveSession(null);
               setSession(null);
+              setJobs([]);
+              setNodes([]);
+              setRules([]);
+              setSettings(null);
+              setSelectedJobId("");
+              setInspection(undefined);
+              setJobsLoaded(false);
+              setQueueError("");
+              setQuickUri("");
+              setBatchMode(false);
+              setToast("");
             }}
-            title="Desconectar"
+            title="Desconectar" aria-label="Desconectar"
           >
             <LogOut size={15} />
           </button>
@@ -273,7 +411,7 @@ export function App() {
 
       <aside className="sidebar">
         <div>
-          <div className="nav-section-title">Navegação</div>
+
           <button className={`nav-item ${view === "queue" ? "active" : ""}`} onClick={() => setView("queue")}>
             <Download size={16} /> Fila & Histórico
             <span className="nav-count">{jobs.length}</span>
@@ -291,33 +429,12 @@ export function App() {
           </button>
         </div>
 
-        {view === "queue" && (
-          <div>
-            <div className="nav-section-title">Filtros</div>
-            {[
-              ["all", "Todos"],
-              ["active", "Ativos"],
-              ["completed", "Concluídos"],
-              ["paused", "Pausados"],
-              ["failed", "Com erro"],
-            ].map(([key, label]) => (
-              <button
-                key={key}
-                className={`nav-item ${filterState === key ? "active" : ""}`}
-                onClick={() => setFilterState(key)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        )}
-
         <div className="storage-card">
           <div className="row" style={{ justifyContent: "space-between" }}>
             <strong>Malha Mesh</strong>
             <span className="mono">{nodes.filter((n) => n.status === "online").length} online</span>
           </div>
-          <div className="muted">Espaço livre somado: <span className="mono">{formatBytes(totalFreeBytes)}</span></div>
+          <div className="muted">Espaço livre nos nós online: <span className="mono">{formatBytes(totalFreeBytes)}</span></div>
           <div className="muted">Sessão: <span className="mono">{isTauriDesktop() ? "desktop" : session.mode}</span></div>
         </div>
       </aside>
@@ -325,87 +442,125 @@ export function App() {
       <main className="main-pane">
         {view === "queue" && (
           <>
-            <div className="main-header">
-              <h2>Fila de Downloads</h2>
-              <span className="muted">{filteredJobs.length} item(ns)</span>
+            <div className="main-header queue-header">
+              <div>
+                <h2>Downloads</h2>
+                <span className="muted">{jobs.length} na fila e no histórico</span>
+              </div>
+              <div className="queue-rates" aria-label="Taxas de transferência">
+                <span title="Download"><ArrowDownToLine size={15} /> {formatBytes(transfers.down)}/s</span>
+                <span title="Upload"><ArrowUpFromLine size={15} /> {formatBytes(transfers.up)}/s</span>
+              </div>
             </div>
-            <div className="quick-add-bar">
-              <Sparkles size={15} color="var(--accent)" />
-              <input
-                className="input mono"
-                placeholder="Cole um magnet, link HTTP ou vídeo e aperte Enter (tudo preenchido automaticamente)…"
-                value={quickUri}
-                onChange={(e) => setQuickUri(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !quickBusy) void handleQuickAdd();
-                }}
-              />
-              <button
-                className="btn btn-primary"
-                disabled={quickBusy || !quickUri.trim()}
-                onClick={handleQuickAdd}
-              >
-                <Download size={14} /> {quickBusy ? "Enviando…" : "Baixar"}
-              </button>
+            <form className={`quick-add-bar ${batchMode ? "batch-add" : ""}`} onSubmit={(event) => { event.preventDefault(); void handleQuickAdd(); }}>
+              <Sparkles size={16} aria-hidden="true" />
+              {batchMode ? (
+                <textarea className="input" rows={3} aria-label="Links do lote" placeholder="Um magnet ou link HTTP(S) por linha"
+                  value={quickUri} disabled={quickBusy} onChange={(event) => setQuickUri(event.target.value)} />
+              ) : (
+                <input className="input" aria-label="Link do download" placeholder="Cole um magnet, URL de arquivo ou vídeo"
+                  value={quickUri} disabled={quickBusy} onChange={(event) => setQuickUri(event.target.value)}
+                  onPaste={(event) => {
+                    const pasted = event.clipboardData.getData("text").trim();
+                    if (!pasted.includes("\n")) return;
+                    event.preventDefault();
+                    setBatchMode(true);
+                    setQuickUri([quickUri.trim(), pasted].filter(Boolean).join("\n"));
+                  }} />
+              )}
+              <div className="row quick-controls">
+                <button className="btn" type="button" aria-pressed={batchMode} disabled={quickBusy || (batchMode && batchUris.length > 1)}
+                  onClick={() => { if (batchMode) setQuickUri(batchUris[0] || ""); setBatchMode(!batchMode); }}>
+                  {batchMode ? "Link único" : "Em lote"}
+                </button>
+                <button className="btn btn-primary" disabled={quickBusy || batchUris.length === 0}>
+                  <Download size={14} /> {quickBusy ? "Enviando…" : batchMode ? `Adicionar ${batchUris.length}` : "Baixar"}
+                </button>
+              </div>
+            </form>
+            <div className="queue-controls">
+              <div className="row queue-search">
+                <Search size={16} aria-hidden="true" />
+                <input className="input" type="search" aria-label="Buscar downloads" placeholder="Buscar nome, categoria ou nó"
+                  value={query} onChange={(event) => setQuery(event.target.value)} />
+                <select className="select" aria-label="Ordenar downloads" value={order} onChange={(event) => setOrder(event.target.value)}>
+                  <option value="recent">Mais recentes</option>
+                  <option value="name">Nome</option>
+                  <option value="speed">Velocidade</option>
+                  <option value="progress">Progresso</option>
+                </select>
+              </div>
+              <div className="chip-row" aria-label="Filtrar por estado">
+                {FILTERS.map(([key, label]) => (
+                  <button key={key} className={`chip ${filterState === key ? "active" : ""}`}
+                    aria-pressed={filterState === key} onClick={() => setFilterState(key)}>
+                    {label} <span>{jobs.filter((job) => matchesState(job, key)).length}</span>
+                  </button>
+                ))}
+              </div>
             </div>
-            <div className="scroll-list">
-              {filteredJobs.length === 0 && (
+            <div className="scroll-list queue-list">
+              {queueError && (
+                <div className="queue-notice" role="alert">
+                  <span>Não foi possível atualizar a fila. {queueError}</span>
+                  <button className="btn btn-sm" onClick={() => void refreshAll(client)}>Tentar novamente</button>
+                </div>
+              )}
+              {!queueError && filteredJobs.length === 0 && (
                 <div className="empty-state">
-                  Nenhum download na fila. Cole um magnet ou URL acima — tipo, nome, categoria, regra de destino e nó são preenchidos automaticamente.
+                  {!jobsLoaded ? "Carregando downloads…" : jobs.length === 0 ? "Cole um link acima ou abra Novo Download para adicionar um .torrent." : "Nenhum download corresponde aos filtros."}
+                  {jobsLoaded && jobs.length > 0 && (
+                    <button className="btn" onClick={() => { setQuery(""); setFilterState("all"); }}>Limpar filtros</button>
+                  )}
                 </div>
               )}
               {filteredJobs.map((job) => {
-                const pct = Math.round((job.progress || 0) * 100);
-                const statusClass =
-                  job.state === "completed" ? "pill-ok" : job.state === "failed" ? "pill-err" : "pill-accent";
+                const pct = progressPercent(job);
+                const statusClass = job.state === "completed" ? "pill-ok" : job.state === "failed" ? "pill-err" : "pill-accent";
+                const remaining = eta(job);
+                const pending = pendingJobIds.includes(job.id);
+                const terminal = TERMINAL_STATES.includes(job.state);
+                const fanoutParent = isFanoutAggregate(job);
                 return (
-                  <div
-                    key={job.id}
-                    className={`card clickable ${selectedJob?.id === job.id ? "selected" : ""}`}
-                    onClick={() => setSelectedJobId(job.id)}
-                  >
-                    <div className="card-top">
+                  <article key={job.id} className={`card queue-card ${selectedJob?.id === job.id ? "selected" : ""}`}>
+                    <button className="queue-card-heading" onClick={() => setSelectedJobId(job.id)}
+                      aria-expanded={selectedJob?.id === job.id} aria-controls="download-inspector">
                       <span className="card-title">{job.name}</span>
-                      <span className={`pill ${statusClass}`}>{job.state}</span>
-                      <span className="pill">{job.sourceType}</span>
-                    </div>
-                    <div className="progress-track">
-                      <div
-                        className={`progress-fill ${job.state === "completed" ? "done" : job.state === "failed" ? "err" : ""}`}
-                        style={{ width: `${pct}%` }}
-                      />
+                      <span className={`pill ${statusClass}`}>{JOB_STATES[job.state] || job.state}</span>
+                      <span className="pill">{SOURCE_LABELS[job.sourceType]}</span>
+                    </button>
+                    <div className="progress-track" role="progressbar" aria-label={`Progresso de ${job.name}`} aria-valuenow={pct}>
+                      <div className={`progress-fill ${job.state === "completed" ? "done" : job.state === "failed" ? "err" : ""}`} style={{ width: `${pct}%` }} />
                     </div>
                     <div className="meta-row">
-                      <span>{pct}%</span>
-                      <span>{formatBytes(job.downloadedBytes)} / {formatBytes(job.totalBytes)}</span>
+                      <strong>{pct}%</strong>
+                      <span>{formatBytes(job.downloadedBytes)}{job.totalBytes > 0 && ` / ${formatBytes(job.totalBytes)}`}</span>
                       {job.downloadBps > 0 && <span>↓ {formatBytes(job.downloadBps)}/s</span>}
                       {job.uploadBps > 0 && <span>↑ {formatBytes(job.uploadBps)}/s</span>}
-                      {job.assignedNodeId && <span>nó: {nodeNameMap.get(job.assignedNodeId) || job.assignedNodeId}</span>}
-                      <span>
-                        destino: {job.destType === "suite_inbox" ? `inbox:${suiteAppLabel(job.suiteApp)}` : job.destType}
+                      {remaining && <span>~ {remaining}</span>}
+                    </div>
+                    <div className="queue-card-footer">
+                      <span className="muted">
+                        {fanoutParent ? "Vários nós · " : job.assignedNodeId && `${nodeNameMap.get(job.assignedNodeId) || job.assignedNodeId} · `}
+                        {job.destType === "suite_inbox" ? `Inbox ${suiteAppLabel(job.suiteApp)}` : job.destType}
+                        {job.category && ` · ${job.category}`}
                       </span>
+                      <div className="row queue-actions">
+                        {!fanoutParent && job.state === "downloading" && (
+                          <button className="btn btn-sm" disabled={pending} onClick={() => void changeJob(job, "pause")}><Pause size={13} /> Pausar</button>
+                        )}
+                        {!fanoutParent && (job.state === "paused" || job.state === "failed") && (
+                          <button className="btn btn-sm" disabled={pending} onClick={() => void changeJob(job, "resume")}><Play size={13} /> {job.state === "failed" ? "Tentar novamente" : "Retomar"}</button>
+                        )}
+                        {!fanoutParent && !terminal && (
+                          <button className="btn btn-sm btn-danger" disabled={pending} onClick={() => void changeJob(job, "cancel")}><XCircle size={13} /> Cancelar</button>
+                        )}
+                        {terminal && !fanoutParent && (
+                          <button className="btn btn-sm" disabled={pending} aria-label={`Remover ${job.name} do histórico`} onClick={() => void changeJob(job, "delete")}><Trash2 size={13} /></button>
+                        )}
+                      </div>
                     </div>
-                    <div className="row" onClick={(e) => e.stopPropagation()}>
-                      {job.state === "downloading" && (
-                        <button className="btn btn-sm" onClick={() => client.pauseJob(job.id).then(() => refreshAll(client))}>
-                          <Pause size={13} /> Pausar
-                        </button>
-                      )}
-                      {(job.state === "paused" || job.state === "failed") && (
-                        <button className="btn btn-sm" onClick={() => client.resumeJob(job.id).then(() => refreshAll(client))}>
-                          <Play size={13} /> Retomar
-                        </button>
-                      )}
-                      {!["completed", "cancelled", "failed"].includes(job.state) && (
-                        <button className="btn btn-sm btn-danger" onClick={() => client.cancelJob(job.id).then(() => refreshAll(client))}>
-                          <XCircle size={13} /> Cancelar
-                        </button>
-                      )}
-                      <button className="btn btn-sm" onClick={() => client.deleteJob(job.id).then(() => refreshAll(client))}>
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
+                  </article>
                 );
               })}
             </div>
@@ -711,41 +866,64 @@ export function App() {
         )}
       </main>
 
-      <aside className="viewer-pane">
-        <strong>Inspector</strong>
-        {selectedJob ? (
-          <>
-            <div className="col">
-              <div style={{ fontWeight: 650, wordBreak: "break-word" }}>{selectedJob.name}</div>
-              <span className="muted mono">{selectedJob.id}</span>
+      {view === "queue" && selectedJob && (
+        <aside className="viewer-pane" id="download-inspector" aria-label="Detalhes do download">
+          <div className="viewer-heading">
+            <strong>Detalhes do download</strong>
+            <button className="btn btn-sm" aria-label="Fechar detalhes" onClick={() => setSelectedJobId("")}><X size={15} /></button>
+          </div>
+          <h3>{selectedJob.name}</h3>
+          <dl className="viewer-stats">
+            <dt>Estado</dt><dd>{JOB_STATES[selectedJob.state] || selectedJob.state}</dd>
+            <dt>Nó executor</dt><dd>{nodeNameMap.get(selectedJob.assignedNodeId || "") || selectedJob.assignedNodeId || "—"}</dd>
+            <dt>Destino</dt><dd>{selectedJob.suiteApp ? suiteAppLabel(selectedJob.suiteApp) : selectedJob.destType}</dd>
+            {(selectedJob.sourceType === "magnet" || selectedJob.sourceType === "torrent") && (
+              <>
+                <dt>Pares</dt><dd>{selectedJob.peers}</dd>
+                <dt>Enviado</dt><dd>{formatBytes(selectedJob.uploadedBytes)}</dd>
+                <dt>Taxa de envio</dt><dd>{selectedJob.seedRatio.toFixed(2)} / {selectedJob.maxSeedRatio.toFixed(2)}</dd>
+              </>
+            )}
+            {selectedJob.finalPath && <><dt>Arquivo</dt><dd>{selectedJob.finalPath}</dd></>}
+            {selectedJob.sha256 && <><dt><CheckCircle2 size={13} aria-hidden="true" /> SHA-256</dt><dd className="mono">{selectedJob.sha256}</dd></>}
+          </dl>
+          {selectedJob.errorMsg && <div className="queue-notice">{selectedJob.errorMsg}</div>}
+          {inspection?.id === selectedJob.id && inspection.children.length > 0 && (
+            <div className="viewer-section">
+              <h4>Cópias na malha</h4>
+              {inspection.children.map((copy) => {
+                const current = jobs.find((job) => job.id === copy.id) || copy;
+                return (
+                  <button className="btn copy-link" key={current.id} onClick={() => setSelectedJobId(current.id)}>
+                    <span>{nodeNameMap.get(current.assignedNodeId || "") || current.name}</span>
+                    <span className="pill">{JOB_STATES[current.state] || current.state} · {progressPercent(current)}%</span>
+                  </button>
+                );
+              })}
             </div>
-            <div className="col" style={{ fontSize: 12.5 }}>
-              <div><strong>Estado:</strong> {selectedJob.state}</div>
-              <div><strong>Nó:</strong> {nodeNameMap.get(selectedJob.assignedNodeId || "") || selectedJob.assignedNodeId || "—"}</div>
-              <div><strong>Destino:</strong> {selectedJob.destType}{selectedJob.suiteApp ? ` (${suiteAppLabel(selectedJob.suiteApp)})` : ""}</div>
-              {selectedJob.finalPath && <div className="mono" style={{ wordBreak: "break-all" }}><strong>Arquivo:</strong> {selectedJob.finalPath}</div>}
-              {selectedJob.sha256 && (
-                <div className="row" style={{ fontSize: 11.5 }}>
-                  <CheckCircle2 size={14} color="var(--success)" />
-                  <span className="mono" style={{ wordBreak: "break-all" }}>SHA-256: {selectedJob.sha256}</span>
-                </div>
-              )}
-              {selectedJob.errorMsg && <div className="pill pill-err" style={{ whiteSpace: "normal" }}>{selectedJob.errorMsg}</div>}
-            </div>
-            <div className="col">
-              <div className="nav-section-title">Histórico</div>
-              {selectedEvents.map((ev) => (
-                <div key={ev.id} style={{ fontSize: 12, borderLeft: "2px solid var(--border)", paddingLeft: 8 }}>
-                  <div className="mono" style={{ color: "var(--accent)" }}>{ev.state}</div>
-                  <div className="muted">{ev.message}</div>
-                </div>
-              ))}
-            </div>
-          </>
-        ) : (
-          <div className="muted">Selecione um download para ver detalhes, integridade SHA-256 e histórico de eventos.</div>
-        )}
-      </aside>
+          )}
+          <div className="viewer-section">
+            <h4>Histórico</h4>
+            {inspectionError && <span className="muted" role="alert">{inspectionError}</span>}
+            {!inspectionError && inspection?.id !== selectedJob.id && <span className="muted">Carregando histórico…</span>}
+            {inspection?.id === selectedJob.id && inspection.events.length === 0 && <span className="muted">Nenhum evento registrado.</span>}
+            {inspection?.id === selectedJob.id && inspection.events.map((event) => (
+              <div className="viewer-event" key={event.id}>
+                <strong>{JOB_STATES[event.state] || event.state}</strong>
+                <time dateTime={event.createdAt}>{new Date(event.createdAt).toLocaleString("pt-BR")}</time>
+                <span className="muted">{event.message}</span>
+              </div>
+            ))}
+          </div>
+        </aside>
+      )}
+
+      {toast && (
+        <div className="app-notice">
+          <span role="status">{toast}</span>
+          <button className="btn btn-sm" aria-label="Fechar aviso" onClick={() => setToast("")}><X size={14} /></button>
+        </div>
+      )}
 
       {showAddJob && (
         <AddJobModal

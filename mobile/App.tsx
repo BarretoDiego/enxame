@@ -1,7 +1,9 @@
 import "react-native-url-polyfill/auto";
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
+  AppState,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -25,6 +27,7 @@ import {
   loadSession,
   saveSession,
   suiteAppLabel,
+  type JobDetails,
   type JobInspection,
   type JobRecord,
   type NodeRecord,
@@ -41,6 +44,61 @@ import {
 } from "./src/pairing";
 
 type Tab = "queue" | "nodes" | "rules" | "settings";
+type QueueFilter = "all" | "active" | "completed" | "attention";
+type JobAction = "pause" | "resume" | "cancel" | "remove";
+
+const QUEUE_FILTERS: { id: QueueFilter; label: string }[] = [
+  { id: "all", label: "Todos" },
+  { id: "active", label: "Em andamento" },
+  { id: "completed", label: "Concluídos" },
+  { id: "attention", label: "Atenção" },
+];
+
+const STATE_LABELS: Record<string, string> = {
+  queued: "Na fila",
+  dispatching: "Encaminhando",
+  downloading: "Baixando",
+  seeding: "Semeando",
+  transferring: "Entregando",
+  verifying: "Verificando",
+  completed: "Concluído",
+  paused: "Pausado",
+  failed: "Falhou",
+  cancelled: "Cancelado",
+};
+
+const SOURCE_LABELS = { http: "HTTP", magnet: "Magnet", torrent: "Torrent", ytdlp: "Vídeo" };
+
+const DESTINATION_LABELS: Record<string, string> = {
+  local: "Pasta local",
+  node: "Outro nó",
+  mount: "Pasta de rede",
+  rclone: "Rclone",
+};
+
+function queueGroup(state: string): Exclude<QueueFilter, "all"> {
+  if (state === "completed") return "completed";
+  if (["failed", "paused", "cancelled"].includes(state)) return "attention";
+  return "active";
+}
+
+function sourceList(value: string) {
+  return [...new Set(value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))];
+}
+
+function validSource(source: string) {
+  try {
+    const url = new URL(source);
+    return url.protocol === "magnet:" ? Boolean(url.searchParams.get("xt")) :
+      ["http:", "https:"].includes(url.protocol) && Boolean(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function destinationLabel(type: string, app?: string) {
+  return type === "suite_inbox" ? suiteAppLabel(app) || "Inbox da Suite" : DESTINATION_LABELS[type] ?? type;
+}
 
 const CATEGORY_CHIPS = [
   { id: "", label: "Auto" },
@@ -82,6 +140,18 @@ function EnxameApp() {
   const [pairUri, setPairUri] = useState<string>("");
   const [refreshing, setRefreshing] = useState(false);
   const [toast, setToast] = useState("");
+  const [syncError, setSyncError] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [queueFilter, setQueueFilter] = useState<QueueFilter>("all");
+  const [search, setSearch] = useState("");
+  const [jobActions, setJobActions] = useState<Record<string, JobAction>>({});
+  const actionIds = useRef(new Set<string>());
+  const refreshRequest = useRef(0);
+  const appliedRefresh = useRef(0);
+  const [selectedJob, setSelectedJob] = useState<JobRecord | null>(null);
+  const [jobDetails, setJobDetails] = useState<JobDetails | null>(null);
+  const [detailsError, setDetailsError] = useState("");
+  const [detailsAttempt, setDetailsAttempt] = useState(0);
 
   // Add download modal state
   const [showAdd, setShowAdd] = useState(false);
@@ -92,6 +162,12 @@ function EnxameApp() {
   const [destSubpath, setDestSubpath] = useState("");
   const [preview, setPreview] = useState<JobInspection | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState("");
+  const submissionInProgress = useRef(false);
+  const incomingDuringSubmission = useRef(new Set<string>());
+  const sources = useMemo(() => sourceList(sourceUri), [sourceUri]);
+  const singleSource = sources.length === 1;
+  const invalidSource = sources.some((source) => !validSource(source));
 
   // Pairing screen state
   const [incomingPairUri, setIncomingPairUri] = useState("");
@@ -111,7 +187,8 @@ function EnxameApp() {
       if (lower.startsWith("enxame://pair")) {
         setIncomingPairUri(raw);
       } else if (lower.startsWith("magnet:") || lower.startsWith("http://") || lower.startsWith("https://")) {
-        setSourceUri(raw);
+        if (submissionInProgress.current) incomingDuringSubmission.current.add(raw);
+        setSourceUri((draft) => sourceList(draft).includes(raw) ? draft : draft ? `${draft}\n${raw}` : raw);
         setShowAdd(true);
       }
     }
@@ -120,47 +197,67 @@ function EnxameApp() {
     return () => sub.remove();
   }, []);
 
-  const refreshAll = useCallback(async () => {
+  const refreshAll = useCallback(async (manual = false) => {
     if (!api) return;
-    setRefreshing(true);
-    try {
-      const [j, n, r] = await Promise.all([api.listJobs(), api.listNodes(), api.listRules()]);
-      setJobs(j.jobs || []);
-      setNodes(n.nodes || []);
-      setRules(r.rules || []);
-      try {
-        const [p, d] = await Promise.all([api.listPendingClaims(), api.listDevices()]);
-        setPendingClaims(p.pending || []);
-        setDevices(d.devices || []);
-      } catch {
-        // non-owner
-      }
-    } catch (e) {
-      setToast(e instanceof Error ? e.message : String(e));
-    } finally {
-      setRefreshing(false);
+    const request = ++refreshRequest.current;
+    if (manual) setRefreshing(true);
+    const [jobResult, nodeResult, ruleResult, claimResult, deviceResult] = await Promise.allSettled([
+      api.listJobs(), api.listNodes(), api.listRules(), api.listPendingClaims(), api.listDevices(),
+    ]);
+    if (request < appliedRefresh.current) return;
+    appliedRefresh.current = request;
+
+    if (jobResult.status === "fulfilled") {
+      setJobs(jobResult.value.jobs || []);
+      setLoaded(true);
+      setSyncError("");
+    } else {
+      setSyncError("Fila indisponível. Puxe para tentar novamente.");
     }
+    if (nodeResult.status === "fulfilled") setNodes(nodeResult.value.nodes || []);
+    if (ruleResult.status === "fulfilled") setRules(ruleResult.value.rules || []);
+    if (claimResult.status === "fulfilled") setPendingClaims(claimResult.value.pending || []);
+    if (deviceResult.status === "fulfilled") setDevices(deviceResult.value.devices || []);
+    setRefreshing(false);
   }, [api]);
 
   useEffect(() => {
     if (!api) return;
     void refreshAll();
-    const timer = setInterval(() => void refreshAll(), 5000);
-    return () => clearInterval(timer);
+    const timer = setInterval(() => {
+      if (AppState.currentState === "active") void refreshAll();
+    }, 5000);
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active") void refreshAll();
+    });
+    return () => {
+      appliedRefresh.current = ++refreshRequest.current;
+      clearInterval(timer);
+      subscription.remove();
+    };
   }, [api, refreshAll]);
 
-  // Live auto-fill preview via /v1/jobs/inspect
+  const selectedJobId = selectedJob?.id;
   useEffect(() => {
-    if (!api || !showAdd) return;
-    const trimmed = sourceUri.trim();
-    if (!trimmed) {
-      setPreview(null);
-      return;
-    }
+    if (!api || !selectedJobId) return;
+    let active = true;
+    setJobDetails(null);
+    setDetailsError("");
+    void api.getJob(selectedJobId).then(
+      (details) => { if (active) setJobDetails(details); },
+      (error) => { if (active) setDetailsError(error instanceof Error ? error.message : String(error)); },
+    );
+    return () => { active = false; };
+  }, [api, selectedJobId, detailsAttempt]);
+
+  const inspectionSource = singleSource ? sources[0] : "";
+  useEffect(() => {
+    setPreview(null);
+    if (!api || !showAdd || !inspectionSource || invalidSource) return;
     let cancelled = false;
     const timer = setTimeout(async () => {
       try {
-        const payload: Record<string, unknown> = { sourceUri: trimmed };
+        const payload: Record<string, unknown> = { sourceUri: inspectionSource };
         if (category) payload.category = category;
         if (nameOverride.trim()) payload.name = nameOverride.trim();
         if (destSubpath.trim()) payload.destSubpath = destSubpath.trim();
@@ -169,44 +266,107 @@ function EnxameApp() {
       } catch {
         if (!cancelled) setPreview(null);
       }
-    }, 220);
+    }, 250);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [api, showAdd, sourceUri, category, nameOverride, destSubpath]);
+  }, [api, showAdd, inspectionSource, invalidSource, category, nameOverride, destSubpath]);
 
   async function pasteClipboard() {
     try {
-      const text = (await Clipboard.getStringAsync()).trim();
-      if (text) setSourceUri(text);
+      const pasted = sourceList(await Clipboard.getStringAsync());
+      if (!pasted.length || pasted.some((source) => !validSource(source))) {
+        setSubmitError("Copie links magnet ou HTTP(S), um por linha.");
+        return;
+      }
+      setSourceUri((draft) => [...new Set([...sourceList(draft), ...pasted])].join("\n"));
+      setSubmitError("");
     } catch {
-      // ignore clipboard restrictions
+      setSubmitError("Não foi possível ler a área de transferência.");
     }
   }
 
   async function submitDownload() {
-    if (!api || !sourceUri.trim()) return;
+    if (!api || !sources.length || invalidSource || submissionInProgress.current) return;
+    submissionInProgress.current = true;
     setSubmitting(true);
+    setSubmitError("");
+    const accepted = new Set<string>();
+    const failures: string[] = [];
     try {
-      const payload: Record<string, unknown> = { sourceUri: sourceUri.trim() };
-      if (category) payload.category = category;
-      if (nameOverride.trim()) payload.name = nameOverride.trim();
-      if (destSubpath.trim()) payload.destSubpath = destSubpath.trim();
-      const res = await api.createJob(payload);
-      setSourceUri("");
-      setCategory("");
-      setNameOverride("");
-      setDestSubpath("");
-      setPreview(null);
-      setShowAdd(false);
-      setToast(`Adicionado: ${res.job.name}`);
-      await refreshAll();
-    } catch (e) {
-      setToast(e instanceof Error ? e.message : String(e));
+      for (const source of sources) {
+        const payload: Record<string, unknown> = { sourceUri: source };
+        if (category) payload.category = category;
+        if (singleSource && nameOverride.trim()) payload.name = nameOverride.trim();
+        if (destSubpath.trim()) payload.destSubpath = destSubpath.trim();
+        try {
+          await api.createJob(payload);
+          accepted.add(source);
+        } catch (error) {
+          failures.push(error instanceof Error ? error.message : String(error));
+        }
+      }
+      const remaining = sources.filter((source) => !accepted.has(source));
+      setSourceUri((draft) => sourceList(draft).filter((source) => !accepted.has(source)).join("\n"));
+      const hasNewLinks = [...incomingDuringSubmission.current].some((source) => !sources.includes(source));
+      if (remaining.length) {
+        setSubmitError(accepted.size
+          ? `${accepted.size} adicionado(s). ${remaining.length} link(s) ficaram no campo. ${failures[0]}`
+          : failures[0]);
+      } else if (!hasNewLinks) {
+        setCategory("");
+        setNameOverride("");
+        setDestSubpath("");
+        setPreview(null);
+        setShowAddAdvanced(false);
+        setShowAdd(false);
+        setQueueFilter("all");
+        setSearch("");
+        setTab("queue");
+      }
+      if (accepted.size) {
+        setToast(accepted.size === 1 ? "Download adicionado" : `${accepted.size} downloads adicionados`);
+        await refreshAll();
+      }
     } finally {
+      submissionInProgress.current = false;
+      incomingDuringSubmission.current.clear();
       setSubmitting(false);
     }
+  }
+
+  async function runJobAction(job: JobRecord, action: JobAction) {
+    if (!api || actionIds.current.has(job.id)) return;
+    actionIds.current.add(job.id);
+    setJobActions((current) => ({ ...current, [job.id]: action }));
+    try {
+      const commands = {
+        pause: () => api.pauseJob(job.id),
+        resume: () => api.resumeJob(job.id),
+        cancel: () => api.cancelJob(job.id),
+        remove: () => api.deleteJob(job.id),
+      };
+      await commands[action]();
+      await refreshAll();
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : String(error));
+    } finally {
+      actionIds.current.delete(job.id);
+      setJobActions((current) => {
+        const next = { ...current };
+        delete next[job.id];
+        return next;
+      });
+    }
+  }
+
+  function confirmJobAction(job: JobRecord, action: "cancel" | "remove") {
+    const label = action === "cancel" ? "Cancelar download" : "Remover da fila";
+    Alert.alert(label, job.name, [
+      { text: "Voltar", style: "cancel" },
+      { text: label, style: "destructive", onPress: () => void runJobAction(job, action) },
+    ]);
   }
 
   if (booting) {
@@ -230,10 +390,21 @@ function EnxameApp() {
     );
   }
 
+  const detailedJob = selectedJob && (jobs.find((job) => job.id === selectedJob.id) ?? jobDetails?.job ?? selectedJob);
   const nodeNames = new Map(nodes.map((n) => [n.id, n.name]));
   const onlineCount = nodes.filter((n) => n.status === "online").length;
-  const totalDownBps = jobs.reduce((acc, j) => acc + (j.downloadBps || 0), 0);
-  const activeJobsCount = jobs.filter((j) => !["completed", "failed", "cancelled"].includes(j.state)).length;
+  const isFanoutAggregate = (job: JobRecord) =>
+    job.placementMode === "fanout" && !job.parentJobId && !job.assignedNodeId;
+  const totalDownBps = jobs.reduce((acc, job) => acc + (isFanoutAggregate(job) ? 0 : job.downloadBps || 0), 0);
+  const queueCounts = { all: jobs.length, active: 0, completed: 0, attention: 0 };
+  for (const job of jobs) queueCounts[queueGroup(job.state)]++;
+  const query = search.trim().toLocaleLowerCase("pt-BR");
+  const visibleJobs = jobs.filter((job) =>
+    (queueFilter === "all" || queueFilter === queueGroup(job.state)) &&
+    (!query || [job.name, job.category, nodeNames.get(job.assignedNodeId ?? "")].some(
+      (value) => value?.toLocaleLowerCase("pt-BR").includes(query),
+    )),
+  );
 
   const navItems: Array<{
     key: Tab;
@@ -248,7 +419,7 @@ function EnxameApp() {
       label: "Fila",
       icon: "cloud-download-outline",
       activeIcon: "cloud-download",
-      badge: activeJobsCount > 0 ? activeJobsCount : jobs.length,
+      badge: queueCounts.active,
     },
     {
       key: "nodes",
@@ -280,89 +451,164 @@ function EnxameApp() {
         <View style={{ flex: 1 }}>
           <Text style={styles.brand}>Enxame</Text>
           <Text style={styles.subBrand}>
-            {onlineCount} nó(s) online
+            {onlineCount} {onlineCount === 1 ? "nó online" : "nós online"}
             {totalDownBps > 0 ? ` · ↓ ${formatBytes(totalDownBps)}/s` : ""}
           </Text>
         </View>
         <View style={styles.headerStatusPill}>
-          <View style={[styles.statusDot, { backgroundColor: onlineCount > 0 ? "#10b981" : "#ef4444" }]} />
-          <Text style={styles.headerStatusText}>{onlineCount > 0 ? "Malha ativa" : "Offline"}</Text>
+          <View style={[styles.statusDot, { backgroundColor: syncError ? "#ef4444" : onlineCount > 0 ? "#10b981" : "#94a3b8" }]} />
+          <Text style={styles.headerStatusText}>{syncError ? "Sem conexão" : !loaded ? "Conectando" : onlineCount > 0 ? "Malha ativa" : "Sem nós online"}</Text>
         </View>
       </View>
 
       {toast ? (
-        <Pressable style={styles.toast} onPress={() => setToast("")}>
-          <Text style={styles.toastText}>{toast}</Text>
+        <Pressable style={styles.toast} accessibilityRole="button" accessibilityHint="Dispensa a mensagem" onPress={() => setToast("")}>
+          <Text accessibilityLiveRegion="polite" style={styles.toastText}>{toast}</Text>
         </Pressable>
       ) : null}
 
       <ScrollView
         style={styles.body}
         contentContainerStyle={[styles.scrollContent, { paddingBottom: Math.max(insets.bottom, 12) + 104 }]}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refreshAll} tintColor="#f59e0b" />}
+        keyboardShouldPersistTaps="handled"
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void refreshAll(true)} tintColor="#f59e0b" />}
       >
         {tab === "queue" && (
           <>
-            {jobs.length === 0 && (
-              <View style={styles.card}>
-                <Text style={styles.muted}>
-                  Nenhum download na fila. Toque em "+ Baixar" ou abra qualquer link magnet: no Android — tipo, nome,
-                  categoria e destino são preenchidos automaticamente.
-                </Text>
+            <View style={styles.queueHeader}>
+              <Text accessibilityRole="header" style={styles.queueTitle}>Downloads</Text>
+              <Text style={styles.meta}>{queueCounts.active} em andamento · {queueCounts.completed} concluídos</Text>
+            </View>
+            {syncError ? (
+              <Pressable accessibilityRole="button" onPress={() => void refreshAll(true)} style={styles.toast}>
+                <Text accessibilityLiveRegion="polite" style={styles.toastText}>{syncError} Toque para reconectar.</Text>
+              </Pressable>
+            ) : null}
+            {!loaded && !syncError ? <ActivityIndicator accessibilityLabel="Carregando downloads" color="#f59e0b" /> : null}
+            {loaded && jobs.length === 0 && !syncError ? (
+              <View style={styles.emptyQueue}>
+                <Ionicons name="cloud-download-outline" color="#f59e0b" size={30} />
+                <Text accessibilityRole="header" style={styles.text}>Sua fila está vazia</Text>
+                <Text style={styles.muted}>Adicione links magnet, arquivos por URL ou vídeos.</Text>
+                <Pressable accessibilityRole="button" style={styles.primaryBtn} onPress={() => setShowAdd(true)}>
+                  <Text style={styles.primaryBtnText}>Adicionar downloads</Text>
+                </Pressable>
               </View>
-            )}
-            {jobs.map((job) => {
-              const pct = Math.round((job.progress || 0) * 100);
-              const badgeColor =
-                job.state === "completed" ? "#10b981" : job.state === "failed" ? "#ef4444" : "#f59e0b";
-              const badgeBg =
-                job.state === "completed"
-                  ? "rgba(16, 185, 129, 0.14)"
-                  : job.state === "failed"
-                    ? "rgba(239, 68, 68, 0.14)"
-                    : "rgba(245, 158, 11, 0.14)";
+            ) : null}
+            {jobs.length > 0 ? (
+              <>
+                <View style={styles.searchField}>
+                  <Ionicons name="search" color="#94a3b8" size={19} />
+                  <TextInput
+                    accessibilityLabel="Buscar downloads"
+                    style={styles.searchInput}
+                    placeholder="Buscar por nome, categoria ou nó"
+                    placeholderTextColor="#94a3b8"
+                    value={search}
+                    onChangeText={setSearch}
+                    autoCorrect={false}
+                  />
+                  {search ? (
+                    <Pressable accessibilityRole="button" accessibilityLabel="Limpar busca" hitSlop={12} onPress={() => setSearch("")}>
+                      <Ionicons name="close-circle" color="#94a3b8" size={21} />
+                    </Pressable>
+                  ) : null}
+                </View>
+                <View style={styles.chipWrap}>
+                  {QUEUE_FILTERS.map((filter) => (
+                    <Pressable
+                      key={filter.id}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: queueFilter === filter.id }}
+                      style={[styles.chip, queueFilter === filter.id && styles.chipActive]}
+                      onPress={() => setQueueFilter(filter.id)}
+                    >
+                      <Text style={[styles.chipText, queueFilter === filter.id && styles.chipTextActive]}>
+                        {filter.label} {queueCounts[filter.id]}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+                {visibleJobs.length === 0 ? (
+                  <View style={styles.card}><Text style={styles.muted}>Nenhum download corresponde à busca e ao filtro.</Text></View>
+                ) : null}
+              </>
+            ) : null}
+            {visibleJobs.map((job) => {
+              const pct = Math.min(100, Math.max(0, Math.round((job.progress || 0) * 100)));
+              const busy = Boolean(jobActions[job.id]);
+              const terminal = ["completed", "failed", "cancelled"].includes(job.state);
+              const aggregate = isFanoutAggregate(job);
+              const badgeColor = job.state === "completed" ? "#6ee7b7" :
+                job.state === "failed" ? "#fca5a5" : job.state === "cancelled" ? "#cbd5e1" : "#fbbf24";
+              const torrent = job.sourceType === "magnet" || job.sourceType === "torrent";
+              const node = job.assignedNodeId && nodeNames.get(job.assignedNodeId);
+              const remaining = job.totalBytes - job.downloadedBytes;
+              const etaMinutes = job.state === "downloading" && job.downloadBps > 0 && remaining > 0
+                ? Math.ceil(remaining / job.downloadBps / 60) : 0;
               return (
                 <View key={job.id} style={styles.card}>
-                  <View style={styles.cardHeader}>
-                    <Text style={styles.cardTitle}>{job.name}</Text>
-                    <View style={[styles.pillWrap, { backgroundColor: badgeBg }]}>
-                      <Text style={[styles.pillText, { color: badgeColor }]}>{job.state}</Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Detalhes de ${job.name}`}
+                    style={styles.cardHeader}
+                    onPress={() => {
+                      setJobDetails(null);
+                      setDetailsError("");
+                      setSelectedJob(job);
+                    }}
+                  >
+                    <View style={styles.sourceIcon}>
+                      <Ionicons name={torrent ? "magnet-outline" : job.sourceType === "ytdlp" ? "videocam-outline" : "document-outline"} size={19} color="#fbbf24" />
                     </View>
+                    <View style={{ flex: 1, gap: 3 }}>
+                      <Text style={styles.cardTitle}>{job.name}</Text>
+                      <Text style={styles.meta}>{SOURCE_LABELS[job.sourceType]}{job.category ? ` · ${job.category}` : ""}</Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={18} color="#94a3b8" style={styles.detailChevron} />
+                  </Pressable>
+                  <View style={styles.rowBetween}>
+                    <Text style={[styles.pillText, { color: badgeColor }]}>{STATE_LABELS[job.state] ?? job.state}</Text>
+                    <Text style={styles.downloadPercent}>{pct}%</Text>
                   </View>
-                  <View style={styles.progressTrack}>
-                    <View
-                      style={[
-                        styles.progressFill,
-                        { width: `${Math.min(100, Math.max(0, pct))}%`, backgroundColor: badgeColor },
-                      ]}
-                    />
+                  <View accessibilityRole="progressbar" accessibilityValue={{ min: 0, max: 100, now: pct }} style={styles.progressTrack}>
+                    <View style={[styles.progressFill, { width: `${pct}%`, backgroundColor: badgeColor }]} />
                   </View>
-                  <Text style={styles.meta}>
-                    {pct}% · {formatBytes(job.downloadedBytes)} / {formatBytes(job.totalBytes)}
-                    {job.downloadBps > 0 ? ` · ↓ ${formatBytes(job.downloadBps)}/s` : ""}
-                    {job.assignedNodeId ? ` · nó ${nodeNames.get(job.assignedNodeId) || job.assignedNodeId}` : ""}
-                    {job.destType === "suite_inbox" ? ` · ${suiteAppLabel(job.suiteApp)}` : ` · ${job.destType}`}
-                  </Text>
                   <View style={styles.row}>
-                    {job.state === "downloading" && (
-                      <Pressable style={styles.smallBtn} onPress={() => api.pauseJob(job.id).then(refreshAll)}>
+                    <Text style={styles.meta}>
+                      {formatBytes(job.downloadedBytes)}{job.totalBytes > 0 ? ` / ${formatBytes(job.totalBytes)}` : ""}
+                    </Text>
+                    {job.downloadBps > 0 ? <Text style={styles.meta}>↓ {formatBytes(job.downloadBps)}/s</Text> : null}
+                    {job.uploadBps > 0 ? <Text style={styles.meta}>↑ {formatBytes(job.uploadBps)}/s</Text> : null}
+                    {etaMinutes > 0 ? <Text style={styles.meta}>~{etaMinutes} min</Text> : null}
+                    {torrent && job.peers > 0 ? <Text style={styles.meta}>{job.peers} pares</Text> : null}
+                  </View>
+                  <Text style={styles.meta}>{destinationLabel(job.destType, job.suiteApp)}{node ? ` · ${node}` : ""}</Text>
+                  {job.errorMsg ? <Text selectable style={styles.errorText}>{job.errorMsg}</Text> : null}
+                  {aggregate ? (
+                    <Text style={styles.meta}>Controle cada download na fila do nó correspondente.</Text>
+                  ) : <View style={styles.row}>
+                    {["downloading", "seeding"].includes(job.state) && (
+                      <Pressable accessibilityRole="button" disabled={busy} style={styles.smallBtn} onPress={() => void runJobAction(job, "pause")}>
                         <Text style={styles.smallBtnText}>Pausar</Text>
                       </Pressable>
                     )}
-                    {(job.state === "paused" || job.state === "failed") && (
-                      <Pressable style={styles.smallBtn} onPress={() => api.resumeJob(job.id).then(refreshAll)}>
-                        <Text style={styles.smallBtnText}>Retomar</Text>
+                    {["paused", "failed"].includes(job.state) && (
+                      <Pressable accessibilityRole="button" disabled={busy} style={styles.smallBtn} onPress={() => void runJobAction(job, "resume")}>
+                        <Text style={styles.smallBtnText}>{job.state === "failed" ? "Tentar novamente" : "Retomar"}</Text>
                       </Pressable>
                     )}
-                    {!["completed", "cancelled", "failed"].includes(job.state) && (
-                      <Pressable style={styles.smallBtn} onPress={() => api.cancelJob(job.id).then(refreshAll)}>
-                        <Text style={[styles.smallBtnText, { color: "#ef4444" }]}>Cancelar</Text>
+                    {terminal ? (
+                      <Pressable accessibilityRole="button" disabled={busy} style={styles.smallBtn} onPress={() => confirmJobAction(job, "remove")}>
+                        <Text style={styles.smallBtnText}>Remover</Text>
+                      </Pressable>
+                    ) : (
+                      <Pressable accessibilityRole="button" disabled={busy} style={styles.smallBtn} onPress={() => confirmJobAction(job, "cancel")}>
+                        <Text style={[styles.smallBtnText, styles.errorText]}>Cancelar</Text>
                       </Pressable>
                     )}
-                    <Pressable style={styles.smallBtn} onPress={() => api.deleteJob(job.id).then(refreshAll)}>
-                      <Text style={styles.smallBtnText}>Remover</Text>
-                    </Pressable>
-                  </View>
+                    {busy ? <ActivityIndicator accessibilityLabel="Atualizando download" color="#f59e0b" /> : null}
+                  </View>}
                 </View>
               );
             })}
@@ -390,7 +636,7 @@ function EnxameApp() {
               </Text>
               <Text style={styles.meta}>jobs: {n.activeJobs}/{n.maxConcurrent}</Text>
               <View style={styles.row}>
-                <Pressable style={styles.smallBtn} onPress={() => api.refreshNode(n.id).then(refreshAll)}>
+                <Pressable style={styles.smallBtn} onPress={() => api.refreshNode(n.id).then(() => refreshAll())}>
                   <Text style={styles.smallBtnText}>Sondar agora</Text>
                 </Pressable>
               </View>
@@ -428,7 +674,7 @@ function EnxameApp() {
               <View key={r.id} style={styles.card}>
                 <View style={styles.cardHeader}>
                   <Text style={styles.cardTitle}>{r.name}</Text>
-                  <Pressable style={styles.smallBtn} onPress={() => api.deleteRule(r.id).then(refreshAll)}>
+                  <Pressable style={styles.smallBtn} onPress={() => api.deleteRule(r.id).then(() => refreshAll())}>
                     <Text style={{ color: "#ef4444", fontSize: 12, fontWeight: "600" }}>Excluir</Text>
                   </Pressable>
                 </View>
@@ -461,6 +707,15 @@ function EnxameApp() {
                   onPress={async () => {
                     await saveSession(null);
                     setSession(null);
+                    setJobs([]);
+                    setNodes([]);
+                    setRules([]);
+                    setPendingClaims([]);
+                    setDevices([]);
+                    setPairUri("");
+                    setToast("");
+                    setLoaded(false);
+                    setSyncError("");
                   }}
                 >
                   <Text style={[styles.smallBtnText, { color: "#ef4444" }]}>Desconectar</Text>
@@ -486,10 +741,10 @@ function EnxameApp() {
                 <View key={p.requestId} style={styles.rowBetween}>
                   <Text style={styles.text}>{p.device} · {formatCode(p.code)}</Text>
                   <View style={styles.row}>
-                    <Pressable style={styles.smallBtn} onPress={() => api.denyClaim(p.requestId).then(refreshAll)}>
+                    <Pressable style={styles.smallBtn} onPress={() => api.denyClaim(p.requestId).then(() => refreshAll())}>
                       <Text style={{ color: "#ef4444", fontSize: 12 }}>Recusar</Text>
                     </Pressable>
-                    <Pressable style={styles.primaryBtnSm} onPress={() => api.approveClaim(p.requestId).then(refreshAll)}>
+                    <Pressable style={styles.primaryBtnSm} onPress={() => api.approveClaim(p.requestId).then(() => refreshAll())}>
                       <Text style={styles.primaryBtnText}>Aprovar</Text>
                     </Pressable>
                   </View>
@@ -511,6 +766,8 @@ function EnxameApp() {
               <Pressable
                 key={item.key}
                 style={[styles.dockItem, active && styles.dockItemActive]}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
                 onPress={() => setTab(item.key)}
               >
                 <View style={styles.iconBox}>
@@ -547,10 +804,8 @@ function EnxameApp() {
           <Pressable
             accessibilityLabel="Novo download"
             style={({ pressed }) => [styles.dockFab, pressed && { transform: [{ scale: 0.94 }] }]}
-            onPress={() => {
-              setShowAdd(true);
-              void pasteClipboard();
-            }}
+            accessibilityRole="button"
+            onPress={() => setShowAdd(true)}
           >
             <Ionicons name="add" size={26} color="#111419" />
           </Pressable>
@@ -561,6 +816,8 @@ function EnxameApp() {
               <Pressable
                 key={item.key}
                 style={[styles.dockItem, active && styles.dockItemActive]}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
                 onPress={() => setTab(item.key)}
               >
                 <View style={styles.iconBox}>
@@ -596,7 +853,69 @@ function EnxameApp() {
         </View>
       </View>
 
-      <Modal visible={showAdd} animationType="slide" transparent onRequestClose={() => setShowAdd(false)}>
+      <Modal
+        visible={Boolean(detailedJob) && !showAdd}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setSelectedJob(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          {detailedJob ? (
+            <View style={[styles.modalCard, { paddingBottom: Math.max(insets.bottom, 16) + 12 }]}>
+              <ScrollView contentContainerStyle={{ gap: 12 }}>
+                <View style={styles.rowBetween}>
+                  <Text accessibilityRole="header" style={styles.queueTitle}>Detalhes</Text>
+                  <Pressable accessibilityRole="button" style={styles.smallBtn} onPress={() => setSelectedJob(null)}>
+                    <Text style={styles.smallBtnText}>Fechar</Text>
+                  </Pressable>
+                </View>
+                <Text selectable style={styles.text}>{detailedJob.name}</Text>
+                <View style={styles.card}>
+                  <Text style={styles.meta}>{STATE_LABELS[detailedJob.state] ?? detailedJob.state} · {destinationLabel(detailedJob.destType, detailedJob.suiteApp)}</Text>
+                  {detailedJob.destSubpath ? <Text selectable style={styles.meta}>Subpasta · {detailedJob.destSubpath}</Text> : null}
+                  {detailedJob.finalPath ? <Text selectable style={styles.meta}>Arquivo · {detailedJob.finalPath}</Text> : null}
+                  {detailedJob.sha256 ? <Text selectable style={styles.meta}>SHA-256 · {detailedJob.sha256}</Text> : null}
+                  {detailedJob.seedRatio > 0 ? <Text style={styles.meta}>Proporção de envio · {detailedJob.seedRatio.toFixed(2)}</Text> : null}
+                </View>
+                {detailsError ? (
+                  <Pressable accessibilityRole="button" style={styles.smallBtn} onPress={() => setDetailsAttempt((attempt) => attempt + 1)}>
+                    <Text style={styles.errorText}>{detailsError} Toque para tentar novamente.</Text>
+                  </Pressable>
+                ) : null}
+                {!jobDetails && !detailsError ? <ActivityIndicator accessibilityLabel="Carregando histórico" color="#f59e0b" /> : null}
+                {jobDetails?.children?.length ? (
+                  <View style={styles.card}>
+                    <Text accessibilityRole="header" style={styles.text}>Downloads por nó</Text>
+                    {jobDetails.children.map((child) => (
+                      <Text key={child.id} style={styles.meta}>
+                        {nodeNames.get(child.assignedNodeId ?? "") ?? child.name} · {STATE_LABELS[child.state] ?? child.state}
+                      </Text>
+                    ))}
+                  </View>
+                ) : null}
+                {jobDetails ? (
+                  <View style={styles.card}>
+                    <View style={styles.rowBetween}>
+                      <Text accessibilityRole="header" style={styles.text}>Histórico</Text>
+                      <Pressable accessibilityRole="button" style={styles.smallBtn} onPress={() => setDetailsAttempt((attempt) => attempt + 1)}>
+                        <Text style={styles.smallBtnText}>Atualizar</Text>
+                      </Pressable>
+                    </View>
+                    {jobDetails.events?.length ? jobDetails.events.map((event) => (
+                      <View key={event.id} style={styles.eventRow}>
+                        <Text style={styles.text}>{event.message || STATE_LABELS[event.state] || event.state}</Text>
+                        <Text style={styles.meta}>{new Date(event.createdAt).toLocaleString("pt-BR")}</Text>
+                      </View>
+                    )) : <Text style={styles.meta}>Nenhum evento registrado.</Text>}
+                  </View>
+                ) : null}
+              </ScrollView>
+            </View>
+          ) : null}
+        </View>
+      </Modal>
+
+      <Modal visible={showAdd} animationType="slide" transparent onRequestClose={() => { if (!submitting) setShowAdd(false); }}>
         <KeyboardAvoidingView
           style={styles.modalBackdrop}
           behavior={Platform.OS === "ios" ? "padding" : "height"}
@@ -604,34 +923,48 @@ function EnxameApp() {
           <View style={[styles.modalCard, { paddingBottom: Math.max(insets.bottom, 16) + 12 }]}>
             <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 12 }}>
               <View style={styles.rowBetween}>
-                <Text style={styles.cardTitle}>Novo Download</Text>
-                <Pressable style={styles.smallBtn} onPress={() => setShowAdd(false)}>
+                <Text accessibilityRole="header" style={styles.queueTitle}>Novo download</Text>
+                <Pressable accessibilityRole="button" disabled={submitting} style={styles.smallBtn} onPress={() => setShowAdd(false)}>
                   <Text style={styles.smallBtnText}>Fechar</Text>
                 </Pressable>
               </View>
 
               <View style={styles.rowBetween}>
                 <Text style={styles.label}>Magnet, URL HTTP ou vídeo</Text>
-                <Pressable style={styles.smallBtn} onPress={pasteClipboard}>
+                <Pressable accessibilityRole="button" disabled={submitting} style={styles.smallBtn} onPress={pasteClipboard}>
                   <Text style={styles.smallBtnText}>Colar</Text>
                 </Pressable>
               </View>
               <TextInput
-                style={styles.input}
-                placeholder="magnet:?xt=urn:btih:... ou https://..."
+                accessibilityLabel="Links para baixar, um por linha"
+                style={[styles.input, styles.sourceInput]}
+                multiline
+                editable={!submitting}
+                placeholder="Cole um link por linha"
                 placeholderTextColor="#64748b"
                 value={sourceUri}
-                onChangeText={setSourceUri}
+                onChangeText={(value) => {
+                  setSourceUri(value);
+                  setSubmitError("");
+                }}
                 autoCapitalize="none"
                 autoCorrect={false}
               />
 
+              {invalidSource || submitError ? (
+                <Text accessibilityLiveRegion="polite" style={styles.errorText}>
+                  {invalidSource ? "Use links magnet ou HTTP(S) válidos, um por linha." : submitError}
+                </Text>
+              ) : null}
               <Text style={styles.label}>Categoria (auto por padrão)</Text>
               <View style={styles.chipWrap}>
                 {CATEGORY_CHIPS.map((c) => (
                   <Pressable
                     key={c.id || "auto"}
                     style={[styles.chip, category === c.id && styles.chipActive]}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: category === c.id }}
+                    disabled={submitting}
                     onPress={() => setCategory(c.id)}
                   >
                     <Text style={[styles.chipText, category === c.id && styles.chipTextActive]}>{c.label}</Text>
@@ -655,21 +988,27 @@ function EnxameApp() {
 
               <Pressable onPress={() => setShowAddAdvanced((v) => !v)}>
                 <Text style={styles.advancedToggle}>
-                  {showAddAdvanced ? "▾ Ocultar Avançado" : "▸ Avançado (nome, subpasta)"}
+                  {showAddAdvanced ? "▾ Ocultar opções avançadas" : "▸ Opções avançadas"}
                 </Text>
               </Pressable>
 
               {showAddAdvanced && (
                 <View style={{ gap: 8 }}>
+                  {singleSource ? (
+                    <TextInput
+                      accessibilityLabel="Nome personalizado"
+                      editable={!submitting}
+                      style={styles.input}
+                      placeholder="Nome personalizado (opcional)"
+                      placeholderTextColor="#94a3b8"
+                      value={nameOverride}
+                      onChangeText={setNameOverride}
+                    />
+                  ) : null}
                   <TextInput
                     style={styles.input}
-                    placeholder="Nome personalizado (opcional)"
-                    placeholderTextColor="#64748b"
-                    value={nameOverride}
-                    onChangeText={setNameOverride}
-                  />
-                  <TextInput
-                    style={styles.input}
+                    accessibilityLabel="Subpasta de destino"
+                    editable={!submitting}
                     placeholder="Subpasta de destino (opcional)"
                     placeholderTextColor="#64748b"
                     value={destSubpath}
@@ -680,11 +1019,12 @@ function EnxameApp() {
               )}
 
               <Pressable
-                style={[styles.primaryBtn, { alignItems: "center", opacity: submitting || !sourceUri.trim() ? 0.5 : 1 }]}
-                disabled={submitting || !sourceUri.trim()}
+                accessibilityRole="button"
+                style={[styles.primaryBtn, { alignItems: "center", opacity: submitting || !sources.length || invalidSource ? 0.5 : 1 }]}
+                disabled={submitting || !sources.length || invalidSource}
                 onPress={submitDownload}
               >
-                <Text style={styles.primaryBtnText}>{submitting ? "Enviando..." : "Baixar Agora"}</Text>
+                <Text style={styles.primaryBtnText}>{submitting ? "Adicionando…" : sources.length > 1 ? `Adicionar ${sources.length} downloads` : "Adicionar download"}</Text>
               </Pressable>
             </ScrollView>
           </View>
@@ -921,7 +1261,27 @@ const styles = StyleSheet.create({
   brand: { color: "#eef2f6", fontSize: 21, fontWeight: "700" },
   subBrand: { color: "#94a3b8", fontSize: 12.5, marginTop: 2 },
   body: { flex: 1 },
-  scrollContent: { padding: 14, gap: 12, paddingBottom: 24 },
+  scrollContent: { padding: 16, gap: 12, paddingBottom: 24 },
+  queueHeader: { gap: 4, marginVertical: 4 },
+  queueTitle: { color: "#f8fafc", fontSize: 23, fontWeight: "700", flexShrink: 1 },
+  emptyQueue: {
+    alignItems: "center", gap: 12, backgroundColor: "#161b23", padding: 24,
+    borderRadius: 18, borderColor: "#2a3342", borderWidth: 1,
+  },
+  searchField: {
+    flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12,
+    backgroundColor: "#161b23", borderColor: "#2a3342", borderWidth: 1, borderRadius: 12,
+  },
+  searchInput: { flex: 1, color: "#eef2f6", fontSize: 14, minHeight: 46 },
+  sourceIcon: {
+    width: 42, height: 42, alignItems: "center", justifyContent: "center",
+    backgroundColor: "rgba(245, 158, 11, 0.12)", borderRadius: 12,
+  },
+  detailChevron: { alignSelf: "center" },
+  eventRow: { gap: 3, paddingTop: 10, borderTopWidth: 1, borderTopColor: "#2a3342" },
+  sourceInput: { minHeight: 84, textAlignVertical: "top" },
+  downloadPercent: { color: "#eef2f6", fontSize: 14, fontWeight: "700", fontVariant: ["tabular-nums"] },
+  errorText: { color: "#fca5a5", fontSize: 13, lineHeight: 19 },
   card: {
     backgroundColor: "#161b23",
     borderColor: "#2a3342",
@@ -964,6 +1324,8 @@ const styles = StyleSheet.create({
     borderColor: "#2a3342",
     borderWidth: 1,
     paddingHorizontal: 11,
+    minHeight: 44,
+    justifyContent: "center",
     paddingVertical: 7,
     borderRadius: 9,
   },
@@ -984,6 +1346,8 @@ const styles = StyleSheet.create({
     borderColor: "#2a3342",
     borderWidth: 1,
     paddingHorizontal: 12,
+    minHeight: 44,
+    justifyContent: "center",
     paddingVertical: 7,
     borderRadius: 999,
   },
