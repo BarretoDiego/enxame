@@ -1,459 +1,604 @@
-import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
-import { X, Download, ClipboardPaste, Upload, Sparkles } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from "react";
 import {
-  suiteAppLabel,
-  type ApiClient,
-  type JobInspection,
-  type NodeRecord,
-} from "../lib/api";
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ClipboardPaste,
+  Clapperboard,
+  CopyX,
+  Download,
+  FileDown,
+  Globe,
+  Magnet,
+  Sparkles,
+  Upload,
+  X,
+} from "lucide-react";
+import { suiteAppLabel, type ApiClient, type JobInspection, type JobRecord, type NodeRecord } from "../lib/api";
+import { describeRequestError } from "../lib/errors";
+import {
+  CATEGORY_LABELS,
+  PRIORITIES,
+  categoryLabel,
+  extractLinks,
+  linkIdentity,
+  parseLinks,
+  type LinkKind,
+  type ParsedLink,
+  type Priority,
+} from "../lib/jobs";
+import { MOD_KEY } from "./ui";
+
+export interface TorrentFile {
+  id: string;
+  name: string;
+  b64: string;
+  size: number;
+}
+
+export interface AddJobPreset {
+  text?: string;
+  files?: File[];
+  /** Preselect a node (used by "Trocar de nó"). */
+  targetNodeId?: string;
+  name?: string;
+  category?: string;
+  /** Re-adding a link that is already in the queue (retry elsewhere, new link) is intended. */
+  allowExisting?: boolean;
+}
 
 interface Props {
   client: ApiClient;
   nodes: NodeRecord[];
-  initialUri?: string;
+  jobs: JobRecord[];
+  preset: AddJobPreset;
   onClose: () => void;
-  onSubmit: (payload: Record<string, unknown>) => Promise<void>;
+  onAdded: (added: JobRecord[]) => void;
 }
 
-const CATEGORY_CHIPS = [
-  { id: "", label: "Auto" },
-  { id: "filmes", label: "Filmes" },
-  { id: "series", label: "Séries" },
-  { id: "musica", label: "Música" },
-  { id: "livros", label: "Livros" },
-  { id: "arquivos", label: "Arquivos" },
-];
+const CATEGORY_CHIPS = [{ id: "", label: "Automática" }, ...Object.entries(CATEGORY_LABELS).map(([id, label]) => ({ id, label }))];
 
-const SOURCE_LABELS: Record<string, string> = {
-  magnet: "Magnet",
-  torrent: "Torrent",
-  http: "HTTP",
-  ytdlp: "Vídeo (yt-dlp)",
+const KIND_LABEL: Record<LinkKind | "torrent", string> = {
+  magnet: "Magnet", http: "HTTP", ytdlp: "Vídeo", torrent: "Arquivo .torrent", invalid: "Inválido",
 };
 
-export function AddJobModal({ client, nodes, initialUri = "", onClose, onSubmit }: Props) {
-  const [sourceUri, setSourceUri] = useState(initialUri);
-  const [torrentB64, setTorrentB64] = useState("");
-  const [torrentFileName, setTorrentFileName] = useState("");
-  const [category, setCategory] = useState("");
+function KindIcon({ kind }: { kind: LinkKind | "torrent" }) {
+  if (kind === "magnet") return <Magnet size={15} />;
+  if (kind === "torrent") return <FileDown size={15} />;
+  if (kind === "ytdlp") return <Clapperboard size={15} />;
+  if (kind === "invalid") return <AlertTriangle size={15} />;
+  return <Globe size={15} />;
+}
 
-  // Optional overrides (collapsed under Avançado)
-  const [sourceTypeOverride, setSourceTypeOverride] = useState<"" | "http" | "magnet" | "torrent" | "ytdlp">("");
-  const [nameOverride, setNameOverride] = useState("");
-  const [placementMode, setPlacementMode] = useState<"" | "freest" | "manual" | "fanout">("");
-  const [targetNodeId, setTargetNodeId] = useState(nodes[0]?.id || "");
+function readTorrent(file: File) {
+  return new Promise<TorrentFile>((resolve, reject) => {
+    if (!file.name.toLowerCase().endsWith(".torrent") || file.size === 0 || file.size > 8 * 1024 * 1024) {
+      reject(new Error(`“${file.name}” não é um arquivo .torrent válido.`));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const data = typeof reader.result === "string" ? reader.result.split(",")[1] : "";
+      if (data) resolve({ id: `${file.name}-${file.size}-${file.lastModified}`, name: file.name, b64: data, size: file.size });
+      else reject(new Error(`Não foi possível ler “${file.name}”.`));
+    };
+    reader.onerror = () => reject(new Error(`Não foi possível ler “${file.name}”.`));
+    reader.readAsDataURL(file);
+  });
+}
+
+function destinationText(inspection?: JobInspection) {
+  if (!inspection) return "";
+  const dest = inspection.destType === "suite_inbox" ? `Inbox ${suiteAppLabel(inspection.suiteApp)}`
+    : inspection.destType === "local" ? "Pasta local" : inspection.destType === "node" ? "Outro nó"
+      : inspection.destType === "mount" ? "Rede" : "rclone";
+  return inspection.assignedNodeName ? `${dest} · ${inspection.assignedNodeName}` : dest;
+}
+
+export function AddJobModal({ client, nodes, jobs, preset, onClose, onAdded }: Props) {
+  const [text, setText] = useState(() => (preset.text ? extractLinks(preset.text) : ""));
+  const [torrents, setTorrents] = useState<TorrentFile[]>([]);
+  const [category, setCategory] = useState(preset.category || "");
+  const [priority, setPriority] = useState<Priority>(0);
+  const [includeExisting, setIncludeExisting] = useState(Boolean(preset.allowExisting));
+
+  const [nameOverride, setNameOverride] = useState(preset.name || "");
+  const [placementMode, setPlacementMode] = useState<"" | "manual" | "fanout">(preset.targetNodeId ? "manual" : "");
+  const [targetNodeId, setTargetNodeId] = useState(preset.targetNodeId || nodes.find((n) => n.status === "online")?.id || nodes[0]?.id || "");
   const [destType, setDestType] = useState<"" | "local" | "node" | "mount" | "rclone" | "suite_inbox">("");
   const [destTarget, setDestTarget] = useState("");
   const [suiteApp, setSuiteApp] = useState("matine");
   const [destSubpath, setDestSubpath] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(Boolean(preset.targetNodeId));
 
-  const [preview, setPreview] = useState<JobInspection | null>(null);
+  const [inspections, setInspections] = useState<Record<string, JobInspection | null>>({});
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [error, setError] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
-  const torrentRead = useRef<FileReader | null>(null);
-  const [readingTorrent, setReadingTorrent] = useState(false);
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const closed = useRef(false);
+
+  const existing = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const job of jobs) if (job.sourceUri && !job.parentJobId) map.set(linkIdentity(job.sourceUri), job.name);
+    return map;
+  }, [jobs]);
+  const entries = useMemo(() => parseLinks(text, existing), [text, existing]);
+  const toAdd = entries.filter((entry) => entry.kind !== "invalid" && !entry.duplicateInBatch && (includeExisting || !entry.existingJobName));
+  const invalidCount = entries.filter((entry) => entry.kind === "invalid").length;
+  const duplicateCount = entries.filter((entry) => entry.duplicateInBatch).length;
+  const existingCount = entries.filter((entry) => entry.existingJobName && !entry.duplicateInBatch && entry.kind !== "invalid").length;
+  const totalToAdd = toAdd.length + torrents.length;
+  const single = totalToAdd === 1;
+
+  const commonPayload = useMemo(() => {
+    const payload: Record<string, unknown> = {};
+    if (category) payload.category = category;
+    if (priority !== 0) payload.priority = priority;
+    if (placementMode) payload.placementMode = placementMode;
+    if (placementMode === "manual") payload.targetNodeId = targetNodeId;
+    if (destType) {
+      payload.destType = destType;
+      if (destType === "suite_inbox") payload.suiteApp = suiteApp;
+      if (destTarget.trim()) payload.destTarget = destTarget.trim();
+      if (destSubpath.trim()) payload.destSubpath = destSubpath.trim();
+    }
+    return payload;
+  }, [category, priority, placementMode, targetNodeId, destType, suiteApp, destTarget, destSubpath]);
+  const optionsKey = JSON.stringify(commonPayload) + (single ? nameOverride : "");
 
   useEffect(() => {
     const current = dialog.current;
     current?.showModal();
+    textarea.current?.focus();
     return () => {
+      closed.current = true;
       current?.close();
-      torrentRead.current?.abort();
     };
   }, []);
 
-  function readTorrentFile(file: File) {
-    if (busy) return;
-    if (!file.name.toLowerCase().endsWith(".torrent") || file.size === 0) {
-      setError("Escolha um arquivo .torrent válido.");
-      return;
-    }
-    torrentRead.current?.abort();
-    setTorrentB64("");
-    setTorrentFileName("");
-    setReadingTorrent(true);
-    setError("");
-    const reader = new FileReader();
-    torrentRead.current = reader;
-    reader.onload = () => {
-      const data = typeof reader.result === "string" ? reader.result.split(",")[1] : "";
-      if (data) {
-        setTorrentB64(data);
-        setTorrentFileName(file.name);
-        setSourceUri("");
-      } else {
-        setError("Não foi possível ler o arquivo .torrent.");
-      }
-      setReadingTorrent(false);
+  useEffect(() => {
+    if (preset.files?.length) void addFiles(preset.files);
+    // Preset files are consumed once on open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Server-side preview (name, category, rule, destination, node) for each link, debounced and cached by options.
+  const inspectTargets = useMemo(() => [
+    ...toAdd.slice(0, 40).map((entry) => ({ key: `${entry.uri}|${optionsKey}`, body: { sourceUri: entry.uri } as Record<string, unknown> })),
+    ...torrents.slice(0, 10).map((file) => ({ key: `${file.id}|${optionsKey}`, body: { torrentB64: file.b64 } as Record<string, unknown> })),
+  ], [toAdd, torrents, optionsKey]);
+
+  const requested = useRef(new Set<string>());
+  useEffect(() => {
+    const missing = inspectTargets.filter((target) => !requested.current.has(target.key));
+    if (!missing.length) return;
+    let cancelled = false;
+    const pendingKeys = new Set(missing.map((target) => target.key));
+    pendingKeys.forEach((key) => requested.current.add(key));
+    const overrides = { ...commonPayload, ...(single && nameOverride.trim() ? { name: nameOverride.trim() } : {}) };
+    const timer = setTimeout(async () => {
+      const queue = [...missing];
+      const worker = async () => {
+        while (queue.length && !cancelled) {
+          const target = queue.shift()!;
+          let result: JobInspection | null = null;
+          try {
+            result = await client.inspectJob({ ...target.body, ...overrides });
+          } catch {
+            result = null;
+          }
+          pendingKeys.delete(target.key);
+          if (!cancelled) setInspections((current) => ({ ...current, [target.key]: result }));
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
+    }, 260);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      // Unfinished lookups may be retried by the next run.
+      pendingKeys.forEach((key) => requested.current.delete(key));
     };
-    reader.onerror = () => {
-      setError("Não foi possível ler o arquivo .torrent.");
-      setReadingTorrent(false);
-    };
-    reader.readAsDataURL(file);
+  }, [inspectTargets, client, commonPayload, single, nameOverride]);
+
+  async function addFiles(files: File[]) {
+    const results = await Promise.allSettled(files.map(readTorrent));
+    if (closed.current) return;
+    const ok = results.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
+    const failed = results.flatMap((result) => (result.status === "rejected" ? [(result.reason as Error).message] : []));
+    if (ok.length) setTorrents((current) => [...current, ...ok.filter((file) => !current.some((item) => item.id === file.id))]);
+    setError(failed.join(" "));
   }
 
-  function handleTorrentFile(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (file) readTorrentFile(file);
-    e.target.value = "";
-  }
-
-  function handleDrop(e: DragEvent<HTMLDivElement>) {
-    e.preventDefault();
-    setDragging(false);
-    const file = e.dataTransfer.files?.[0];
-    if (busy) return;
-    if (file) {
-      readTorrentFile(file);
-      return;
-    }
-    const text = e.dataTransfer.getData("text/plain")?.trim();
-    if (text) useSourceLink(text);
-  }
-
-  function useSourceLink(text: string) {
-    torrentRead.current?.abort();
-    setReadingTorrent(false);
-    setSourceUri(text);
-    setTorrentFileName("");
-    setTorrentB64("");
+  function appendText(raw: string) {
+    const links = extractLinks(raw);
+    if (!links) return;
+    setText((current) => [current.trimEnd(), links].filter(Boolean).join("\n"));
     setError("");
+  }
+
+  function removeLine(entry: ParsedLink) {
+    setText((current) => current.split(/\r?\n/).filter((_, index) => index !== entry.line).join("\n"));
+  }
+
+  function removeDuplicates() {
+    const drop = new Set(entries.filter((entry) => entry.duplicateInBatch || entry.kind === "invalid" || (entry.existingJobName && !includeExisting)).map((entry) => entry.line));
+    setText((current) => current.split(/\r?\n/).filter((_, index) => !drop.has(index)).join("\n"));
   }
 
   async function pasteFromClipboard() {
     try {
-      const text = (await navigator.clipboard.readText()).trim();
-      if (text) useSourceLink(text);
+      const clip = await navigator.clipboard.readText();
+      if (clip.trim()) appendText(clip);
+      else setError("A área de transferência está vazia.");
     } catch {
-      setError("Cole manualmente com Cmd/Ctrl+V (permissão de clipboard negada).");
+      setError(`O navegador bloqueou a leitura da área de transferência. Use ${MOD_KEY}+V no campo de links.`);
+      textarea.current?.focus();
     }
   }
 
-  useEffect(() => {
-    const trimmed = sourceUri.trim();
-    setPreview(null);
-    if (!trimmed && !torrentB64) {
-      setPreview(null);
+  function onTextPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const files = [...event.clipboardData.files].filter((file) => file.name.toLowerCase().endsWith(".torrent"));
+    if (files.length) {
+      event.preventDefault();
+      void addFiles(files);
       return;
     }
-    let cancelled = false;
-    const timer = setTimeout(async () => {
-      try {
-        const payload: Record<string, unknown> = {
-          sourceUri: trimmed,
-          category: category.trim(),
-        };
-        if (torrentB64) payload.torrentB64 = torrentB64;
-        if (sourceTypeOverride) payload.sourceType = sourceTypeOverride;
-        if (nameOverride.trim()) payload.name = nameOverride.trim();
-        if (placementMode) payload.placementMode = placementMode;
-        if (placementMode === "manual") payload.targetNodeId = targetNodeId;
-        if (destType) {
-          payload.destType = destType;
-          if (destType === "suite_inbox") payload.suiteApp = suiteApp;
-          if (destTarget.trim()) payload.destTarget = destTarget.trim();
-          if (destSubpath.trim()) payload.destSubpath = destSubpath.trim();
-        }
-        const ins = await client.inspectJob(payload);
-        if (!cancelled) {
-          setPreview(ins);
-        }
-      } catch {
-        if (!cancelled) setPreview(null);
-      }
-    }, 180);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [
-    client,
-    sourceUri,
-    torrentB64,
-    category,
-    sourceTypeOverride,
-    nameOverride,
-    placementMode,
-    targetNodeId,
-    destType,
-    suiteApp,
-    destTarget,
-    destSubpath,
-  ]);
+    const pasted = event.clipboardData.getData("text");
+    const links = extractLinks(pasted);
+    if (links && links !== pasted.trim()) {
+      event.preventDefault();
+      appendText(pasted);
+    }
+  }
+
+  function handleDrop(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setDragging(false);
+    if (busy) return;
+    const files = [...event.dataTransfer.files];
+    if (files.length) {
+      void addFiles(files);
+      return;
+    }
+    const dropped = event.dataTransfer.getData("text/uri-list") || event.dataTransfer.getData("text/plain");
+    if (dropped.trim()) appendText(dropped);
+  }
 
   async function submit() {
-    if (busy || readingTorrent) return;
-    if (!sourceUri.trim() && !torrentB64) {
-      setError("Cole um magnet, URL ou selecione um arquivo .torrent.");
+    if (busy) return;
+    if (!totalToAdd) {
+      setError(entries.length ? "Nenhum link válido para adicionar. Revise os itens marcados." : "Cole um magnet, um link HTTP(S) ou escolha um arquivo .torrent.");
       return;
     }
-    setError("");
     setBusy(true);
-    try {
-      const payload: Record<string, unknown> = {};
-      if (sourceUri.trim()) payload.sourceUri = sourceUri.trim();
-      if (torrentB64) payload.torrentB64 = torrentB64;
-      if (sourceTypeOverride) payload.sourceType = sourceTypeOverride;
-      if (nameOverride.trim()) payload.name = nameOverride.trim();
-      if (category.trim()) payload.category = category.trim();
-      if (placementMode) payload.placementMode = placementMode;
-      if (placementMode === "manual") payload.targetNodeId = targetNodeId;
-      if (destType) {
-        payload.destType = destType;
-        if (destType === "suite_inbox") payload.suiteApp = suiteApp;
-        if (destTarget.trim()) payload.destTarget = destTarget.trim();
-        if (destSubpath.trim()) payload.destSubpath = destSubpath.trim();
+    setError("");
+    const added: JobRecord[] = [];
+    const failedLines = new Set<number>();
+    const failedTorrents: TorrentFile[] = [];
+    const messages: string[] = [];
+    const total = totalToAdd;
+    setProgress({ done: 0, total });
+    const extra = single && nameOverride.trim() ? { name: nameOverride.trim() } : {};
+    for (const entry of toAdd) {
+      try {
+        const res = await client.createJob({ sourceUri: entry.uri, ...commonPayload, ...extra });
+        added.push(res.job);
+      } catch (err) {
+        failedLines.add(entry.line);
+        messages.push(`${entry.name}: ${describeRequestError(err).message}`);
       }
-      await onSubmit(payload);
-      onClose();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
+      if (closed.current) return;
+      setProgress({ done: added.length + failedLines.size, total });
     }
+    for (const file of torrents) {
+      try {
+        const res = await client.createJob({ torrentB64: file.b64, sourceType: "torrent", ...commonPayload, ...extra });
+        added.push(res.job);
+      } catch (err) {
+        failedTorrents.push(file);
+        messages.push(`${file.name}: ${describeRequestError(err).message}`);
+      }
+      if (closed.current) return;
+      setProgress({ done: added.length + failedLines.size + failedTorrents.length, total });
+    }
+    setBusy(false);
+    setProgress(null);
+    if (added.length) onAdded(added);
+    if (!messages.length) {
+      onClose();
+      return;
+    }
+    // Keep only what failed so the user can fix and resend.
+    const lines = text.split(/\r?\n/);
+    setText(lines.filter((_, index) => failedLines.has(index)).join("\n"));
+    setTorrents(failedTorrents);
+    setError(`${added.length ? `${added.length} adicionado(s). ` : ""}Não foi possível adicionar ${messages.length}: ${messages.slice(0, 3).join(" · ")}${messages.length > 3 ? "…" : ""}`);
   }
 
+  const firstInspection = inspectTargets[0] ? inspections[inspectTargets[0].key] : undefined;
+
   return (
-    <dialog ref={dialog} className="download-dialog" aria-labelledby="download-dialog-title"
-      onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
-      onClick={(event) => { if (!busy && event.target === event.currentTarget) onClose(); }}>
+    <dialog
+      ref={dialog}
+      className="download-dialog"
+      aria-labelledby="download-dialog-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) onClose();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !busy) onClose();
+      }}
+    >
       <div
         className={`modal-card ${dragging ? "drop-active" : ""}`}
-        onClick={(e) => e.stopPropagation()}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragging(true);
+        onDragOver={(event) => {
+          event.preventDefault();
+          if (!dragging) setDragging(true);
         }}
-        onDragLeave={() => setDragging(false)}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false);
+        }}
         onDrop={handleDrop}
       >
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <strong id="download-dialog-title" style={{ fontSize: 16 }}>Novo Download</strong>
-          <button className="btn btn-sm" aria-label="Fechar" disabled={busy} onClick={onClose}><X size={14} /></button>
-        </div>
-
-        <div className="col">
-          <div className="row" style={{ justifyContent: "space-between" }}>
-            <label className="field-label" htmlFor="download-source">Link ou arquivo .torrent</label>
-            <div className="row">
-              <button type="button" className="btn btn-sm" disabled={busy} onClick={pasteFromClipboard}>
-                <ClipboardPaste size={13} /> Colar
-              </button>
-              <label className="btn btn-sm" style={{ cursor: "pointer" }}>
-                <Upload size={13} /> .torrent
-                <input type="file" accept=".torrent" aria-label="Selecionar arquivo .torrent" disabled={busy} onChange={handleTorrentFile} className="torrent-file" />
-              </label>
-            </div>
+        <header className="modal-head">
+          <div>
+            <h2 id="download-dialog-title">Adicionar downloads</h2>
+            <p className="muted">Magnets, links HTTP(S), vídeos e arquivos .torrent — um por linha.</p>
           </div>
-          <input
+          <button className="icon-btn" aria-label="Fechar" disabled={busy} onClick={onClose}><X size={17} /></button>
+        </header>
+
+        <div className="grabber-input">
+          <textarea
+            ref={textarea}
             autoFocus
-            id="download-source"
-            disabled={busy}
             className="input mono"
-            placeholder="magnet:?xt=urn:btih:... ou https://..."
-            value={sourceUri}
-            onChange={(e) => useSourceLink(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !busy) void submit();
+            rows={entries.length > 3 ? 4 : 3}
+            aria-label="Links para baixar, um por linha"
+            placeholder={"magnet:?xt=urn:btih:…\nhttps://exemplo.org/arquivo.iso"}
+            value={text}
+            disabled={busy}
+            spellCheck={false}
+            onChange={(event) => {
+              setText(event.target.value);
+              setError("");
+            }}
+            onPaste={onTextPaste}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                event.preventDefault();
+                void submit();
+              }
             }}
           />
-          {readingTorrent && <span className="muted" role="status">Lendo arquivo .torrent…</span>}
-          {torrentFileName && (
-            <div className="row" style={{ justifyContent: "space-between" }}>
-              <span className="pill pill-accent">Arquivo: {torrentFileName}</span>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => {
-                  setTorrentB64("");
-                  setTorrentFileName("");
+          <div className="grabber-tools">
+            <button type="button" className="btn btn-sm" disabled={busy} onClick={pasteFromClipboard}>
+              <ClipboardPaste size={14} /> Colar da área de transferência
+            </button>
+            <label className={`btn btn-sm file-btn ${busy ? "disabled" : ""}`}>
+              <Upload size={14} /> Escolher .torrent
+              <input
+                type="file"
+                accept=".torrent,application/x-bittorrent"
+                multiple
+                aria-label="Escolher arquivos .torrent"
+                disabled={busy}
+                onChange={(event: ChangeEvent<HTMLInputElement>) => {
+                  const files = [...(event.target.files || [])];
+                  event.target.value = "";
+                  if (files.length) void addFiles(files);
                 }}
-              >
-                Limpar .torrent
-              </button>
-            </div>
-          )}
+              />
+            </label>
+            <span className="drop-hint">ou arraste arquivos e links para cá</span>
+          </div>
         </div>
 
-        <div className="col">
-          <label className="field-label">Categoria (opcional — preenchida automaticamente)</label>
-          <div className="chip-row">
-            {CATEGORY_CHIPS.map((c) => {
-              const active = category === c.id;
+        {(entries.length > 0 || torrents.length > 0) && (
+          <div className="grabber-list" role="list" aria-label="Itens detectados">
+            {torrents.map((file) => {
+              const inspection = inspections[`${file.id}|${optionsKey}`] || undefined;
               return (
-                <button
-                  key={c.id || "auto"}
-                  type="button"
-                  className={`chip ${active ? "active" : ""}`}
-                  aria-pressed={active}
-                  onClick={() => setCategory(c.id)}
-                >
-                  {c.label}
-                </button>
+                <div className="grab-item" role="listitem" key={file.id}>
+                  <span className="grab-kind kind-torrent" title={KIND_LABEL.torrent}><KindIcon kind="torrent" /></span>
+                  <div className="grab-main">
+                    <span className="grab-name">{inspection?.name || file.name}</span>
+                    <span className="grab-meta">
+                      {KIND_LABEL.torrent}
+                      {inspection?.category && <span className="tag">{categoryLabel(inspection.category)}</span>}
+                      {inspection && <span>→ {destinationText(inspection)}</span>}
+                    </span>
+                  </div>
+                  <button className="icon-btn icon-btn-sm" aria-label={`Remover ${file.name}`} disabled={busy}
+                    onClick={() => setTorrents((current) => current.filter((item) => item.id !== file.id))}><X size={14} /></button>
+                </div>
+              );
+            })}
+            {entries.map((entry) => {
+              const inspection = inspections[`${entry.uri}|${optionsKey}`] || undefined;
+              const skipped = entry.kind === "invalid" || entry.duplicateInBatch || (entry.existingJobName && !includeExisting);
+              const cat = inspection?.category || category || entry.category;
+              return (
+                <div className={`grab-item ${skipped ? "skipped" : ""} ${entry.kind === "invalid" ? "invalid" : ""}`} role="listitem" key={`${entry.line}-${entry.uri}`}>
+                  <span className={`grab-kind kind-${entry.kind}`} title={KIND_LABEL[entry.kind]}><KindIcon kind={entry.kind} /></span>
+                  <div className="grab-main">
+                    <span className="grab-name" title={entry.uri}>{entry.kind === "invalid" ? entry.uri : (single && nameOverride.trim()) || inspection?.name || entry.name}</span>
+                    <span className="grab-meta">
+                      {entry.kind === "invalid" ? (
+                        <span className="flag flag-err">Não parece um magnet nem um link HTTP(S)</span>
+                      ) : (
+                        <>
+                          {KIND_LABEL[entry.kind]}
+                          {cat && <span className="tag">{categoryLabel(cat)}</span>}
+                          {inspection && <span>→ {destinationText(inspection)}</span>}
+                          {entry.duplicateInBatch && <span className="flag flag-warn">Repetido na lista</span>}
+                          {!entry.duplicateInBatch && entry.existingJobName && (
+                            <span className="flag flag-warn" title={entry.existingJobName}>Já está na fila{includeExisting ? " (será adicionado de novo)" : ""}</span>
+                          )}
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  <button className="icon-btn icon-btn-sm" aria-label={`Remover ${entry.name}`} disabled={busy} onClick={() => removeLine(entry)}><X size={14} /></button>
+                </div>
               );
             })}
           </div>
-        </div>
+        )}
 
-        {preview && (
-          <div className="autofill-preview">
-            <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-              <span className="row" style={{ fontSize: 12.5, fontWeight: 600 }}>
-                <Sparkles size={14} color="var(--accent)" /> Preenchido automaticamente
-              </span>
-              <div className="row" style={{ flexWrap: "wrap" }}>
-                <span className="pill pill-accent">{SOURCE_LABELS[preview.sourceType] || preview.sourceType}</span>
-                {preview.category && (
-                  <span className="pill pill-info">
-                    {preview.category}{preview.categoryAuto ? " (auto)" : ""}
-                  </span>
-                )}
-              </div>
-            </div>
-            <div style={{ fontWeight: 600, fontSize: 13.5, wordBreak: "break-word" }}>{preview.name}</div>
-            <div className="meta-row">
-              <span>
-                destino:{" "}
-                {preview.destType === "suite_inbox"
-                  ? `Inbox ${suiteAppLabel(preview.suiteApp)}`
-                  : preview.destType}
-              </span>
-              {preview.assignedNodeName && <span>nó: {preview.assignedNodeName}</span>}
-              {preview.matchedRuleName && <span>regra: {preview.matchedRuleName}</span>}
-            </div>
+        {(invalidCount > 0 || duplicateCount > 0 || existingCount > 0) && (
+          <div className="grabber-summary">
+            <span>
+              {[invalidCount && `${invalidCount} inválido(s)`, duplicateCount && `${duplicateCount} repetido(s)`, existingCount && `${existingCount} já na fila`]
+                .filter(Boolean).join(" · ")}
+            </span>
+            {existingCount > 0 && (
+              <label className="inline-check">
+                <input type="checkbox" checked={includeExisting} onChange={(event) => setIncludeExisting(event.target.checked)} />
+                Adicionar os que já estão na fila
+              </label>
+            )}
+            <button type="button" className="btn btn-sm" disabled={busy} onClick={removeDuplicates}><CopyX size={14} /> Limpar ignorados</button>
           </div>
         )}
 
-        <details className="advanced">
-          <summary>Avançado (nome, nó, destino manual, subpasta)</summary>
-          <div className="col" style={{ marginTop: 10, gap: 10 }}>
-            <div className="grid-2">
-              <div className="col">
-                <label className="field-label">Nome personalizado</label>
-                <input
-                  className="input"
-                  placeholder={preview?.name || "Detectado automaticamente"}
-                  value={nameOverride}
-                  onChange={(e) => setNameOverride(e.target.value)}
-                />
-              </div>
-              <div className="col">
-                <label className="field-label">Forçar tipo de origem</label>
-                <select
-                  className="select"
-                  value={sourceTypeOverride}
-                  onChange={(e) => setSourceTypeOverride(e.target.value as typeof sourceTypeOverride)}
-                >
-                  <option value="">Automático</option>
-                  <option value="magnet">Magnet URI</option>
-                  <option value="torrent">Arquivo .torrent</option>
-                  <option value="http">HTTP / HTTPS direto</option>
-                  <option value="ytdlp">Vídeo / Link (yt-dlp)</option>
-                </select>
-              </div>
-            </div>
+        {single && firstInspection && (
+          <div className="autofill-preview">
+            <Sparkles size={15} aria-hidden="true" />
+            <span>
+              {firstInspection.matchedRuleName ? <>Regra <strong>{firstInspection.matchedRuleName}</strong> → </> : "Destino: "}
+              <strong>{destinationText(firstInspection)}</strong>
+            </span>
+          </div>
+        )}
 
-            <div className="grid-2">
-              <div className="col">
-                <label className="field-label">Escolha de nó na malha</label>
-                <select
-                  className="select"
-                  value={placementMode}
-                  onChange={(e) => setPlacementMode(e.target.value as typeof placementMode)}
-                >
-                  <option value="">Automático (nó mais livre)</option>
-                  <option value="manual">Manual — Escolher nó</option>
-                  <option value="fanout">Fan-out — Todos os nós online</option>
+        <div className="option-grid">
+          <div className="field">
+            <span className="field-label" id="add-category-label">Categoria</span>
+            <div className="chip-row" role="radiogroup" aria-labelledby="add-category-label">
+              {CATEGORY_CHIPS.map((chip) => (
+                <button key={chip.id || "auto"} type="button" role="radio" aria-checked={category === chip.id}
+                  className={`chip ${category === chip.id ? "active" : ""}`} onClick={() => setCategory(chip.id)}>
+                  {chip.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="field">
+            <span className="field-label" id="add-priority-label">Prioridade</span>
+            <div className="segmented" role="radiogroup" aria-labelledby="add-priority-label">
+              {PRIORITIES.map((option) => (
+                <button key={option.value} type="button" role="radio" aria-checked={priority === option.value}
+                  className={priority === option.value ? "active" : ""} onClick={() => setPriority(option.value)}>
+                  {option.value > 0 && <ArrowUp size={13} aria-hidden="true" />}
+                  {option.value < 0 && <ArrowDown size={13} aria-hidden="true" />}
+                  {option.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <details className="advanced" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
+          <summary>Avançado: nó, destino{single ? ", nome" : ""} e subpasta</summary>
+          <div className="advanced-body">
+            {single && (
+              <div className="field">
+                <label htmlFor="add-name">Nome</label>
+                <input id="add-name" className="input" placeholder={firstInspection?.name || "Detectado automaticamente"}
+                  value={nameOverride} onChange={(event) => setNameOverride(event.target.value)} />
+              </div>
+            )}
+            <div className="field-row">
+              <div className="field">
+                <label htmlFor="add-placement">Nó da malha</label>
+                <select id="add-placement" className="select" value={placementMode}
+                  onChange={(event) => setPlacementMode(event.target.value as typeof placementMode)}>
+                  <option value="">Automático (o nó com mais espaço)</option>
+                  <option value="manual">Escolher um nó</option>
+                  <option value="fanout">Todos os nós online (cópias)</option>
                 </select>
               </div>
-              <div className="col">
-                <label className="field-label">Destino manual</label>
-                <select
-                  className="select"
-                  value={destType}
-                  onChange={(e) => setDestType(e.target.value as typeof destType)}
-                >
+              {placementMode === "manual" && (
+                <div className="field">
+                  <label htmlFor="add-node">Nó</label>
+                  <select id="add-node" className="select" value={targetNodeId} onChange={(event) => setTargetNodeId(event.target.value)}>
+                    {nodes.map((node) => (
+                      <option key={node.id} value={node.id}>{node.name}{node.status !== "online" ? " (offline)" : ""}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+            <div className="field-row">
+              <div className="field">
+                <label htmlFor="add-dest">Destino</label>
+                <select id="add-dest" className="select" value={destType} onChange={(event) => setDestType(event.target.value as typeof destType)}>
                   <option value="">Automático (regras de destino)</option>
-                  <option value="suite_inbox">Inbox de app da Suite</option>
+                  <option value="suite_inbox">Inbox de um app da Suite</option>
                   <option value="local">Pasta local do nó</option>
                   <option value="node">Transferir para outro nó</option>
                   <option value="mount">Compartilhamento SMB/NFS</option>
-                  <option value="rclone">Remote rclone</option>
+                  <option value="rclone">Remoto rclone</option>
                 </select>
               </div>
+              {destType === "suite_inbox" && (
+                <div className="field">
+                  <label htmlFor="add-app">App da Suite</label>
+                  <select id="add-app" className="select" value={suiteApp} onChange={(event) => setSuiteApp(event.target.value)}>
+                    <option value="matine">Matinê (filmes e séries)</option>
+                    <option value="vitrola">Vitrola (música)</option>
+                    <option value="lume-books">Lume Books (livros)</option>
+                    <option value="bau-drive">Baú Drive (arquivos)</option>
+                  </select>
+                </div>
+              )}
+              {destType === "node" && (
+                <div className="field">
+                  <label htmlFor="add-dest-node">Nó de destino</label>
+                  <select id="add-dest-node" className="select" value={destTarget} onChange={(event) => setDestTarget(event.target.value)}>
+                    <option value="">Selecione…</option>
+                    {nodes.map((node) => <option key={node.id} value={node.id}>{node.name}</option>)}
+                  </select>
+                </div>
+              )}
+              {(destType === "mount" || destType === "rclone") && (
+                <div className="field">
+                  <label htmlFor="add-target">{destType === "mount" ? "Caminho montado" : "Remoto (ex.: gdrive:downloads)"}</label>
+                  <input id="add-target" className="input mono" value={destTarget} onChange={(event) => setDestTarget(event.target.value)} />
+                </div>
+              )}
             </div>
-
-            {placementMode === "manual" && (
-              <div className="col">
-                <label className="field-label">Nó executor</label>
-                <select className="select" value={targetNodeId} onChange={(e) => setTargetNodeId(e.target.value)}>
-                  {nodes.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {n.name} ({n.status})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-
-            {destType === "suite_inbox" && (
-              <div className="col">
-                <label className="field-label">App da Suite</label>
-                <select className="select" value={suiteApp} onChange={(e) => setSuiteApp(e.target.value)}>
-                  <option value="matine">Matinê (Cinema)</option>
-                  <option value="vitrola">Vitrola (Música)</option>
-                  <option value="lume-books">Lume Books (Livros)</option>
-                  <option value="bau-drive">Baú Drive (Arquivos)</option>
-                </select>
-              </div>
-            )}
-
-            {destType === "node" && (
-              <div className="col">
-                <label className="field-label">Nó de destino</label>
-                <select className="select" value={destTarget} onChange={(e) => setDestTarget(e.target.value)}>
-                  <option value="">Selecione...</option>
-                  {nodes.map((n) => (
-                    <option key={n.id} value={n.id}>{n.name}</option>
-                  ))}
-                </select>
-              </div>
-            )}
-
-            {(destType === "mount" || destType === "rclone") && (
-              <div className="col">
-                <label className="field-label">
-                  {destType === "mount" ? "Caminho montado" : "Remote rclone (ex.: gdrive:downloads)"}
-                </label>
-                <input className="input mono" value={destTarget} onChange={(e) => setDestTarget(e.target.value)} />
-              </div>
-            )}
-
             {destType && (
-              <div className="col">
-                <label className="field-label">Subpasta opcional</label>
-                <input
-                  className="input mono"
-                  placeholder="ex.: documentarios"
-                  value={destSubpath}
-                  onChange={(e) => setDestSubpath(e.target.value)}
-                />
+              <div className="field">
+                <label htmlFor="add-subpath">Subpasta (opcional)</label>
+                <input id="add-subpath" className="input mono" placeholder="ex.: documentarios" value={destSubpath}
+                  onChange={(event) => setDestSubpath(event.target.value)} />
               </div>
             )}
           </div>
         </details>
 
-        {error && <div className="pill pill-err" role="alert" style={{ whiteSpace: "normal", padding: "8px 10px" }}>{error}</div>}
+        {error && <div className="inline-banner tone-err" role="alert"><AlertTriangle size={15} aria-hidden="true" /><span>{error}</span></div>}
 
-        <div className="row" style={{ justifyContent: "flex-end" }}>
-          <button className="btn" disabled={busy} onClick={onClose}>Cancelar</button>
-          <button className="btn btn-primary" disabled={busy || readingTorrent || (!sourceUri.trim() && !torrentB64)} onClick={submit}>
-            <Download size={15} /> {busy ? "Enviando..." : "Baixar Agora"}
-          </button>
-        </div>
+        <footer className="modal-foot">
+          <span className="muted">
+            {progress ? `Adicionando ${progress.done} de ${progress.total}…` : <><kbd>{MOD_KEY}</kbd>+<kbd>↵</kbd> adiciona</>}
+          </span>
+          <div className="row">
+            <button className="btn" disabled={busy} onClick={onClose}>Cancelar</button>
+            <button className="btn btn-primary" disabled={busy || totalToAdd === 0} onClick={() => void submit()}>
+              <Download size={15} />
+              {busy ? "Adicionando…" : totalToAdd > 1 ? `Adicionar ${totalToAdd} downloads` : "Adicionar download"}
+            </button>
+          </div>
+        </footer>
+        {dragging && <div className="drop-overlay" aria-hidden="true"><Upload size={22} /> Solte para adicionar</div>}
       </div>
     </dialog>
   );

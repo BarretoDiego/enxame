@@ -44,11 +44,27 @@ export interface JobRecord {
   peers: number;
   seedRatio: number;
   maxSeedRatio: number;
+  /** Per-job limits in bytes/s (0 = sem limite). Optional on older controllers. */
+  maxDownBps?: number;
+  maxUpBps?: number;
+  /** 1 alta, 0 normal, -1 baixa. Absent on controllers without queue priority. */
+  priority?: number;
   sha256?: string;
   finalPath?: string;
   errorMsg?: string;
   createdAt: string;
   updatedAt: string;
+  completedAt?: string;
+}
+
+/** Fields accepted by PATCH /v1/jobs/{id}; every field is optional. */
+export interface JobPatch {
+  priority?: number;
+  name?: string;
+  category?: string;
+  maxDownBps?: number;
+  maxUpBps?: number;
+  maxSeedRatio?: number;
 }
 
 export interface JobInspection {
@@ -106,6 +122,8 @@ export interface BandwidthSettings {
   tempCleanupHours: number;
   defaultDestType: string;
   diskSafetyMarginBytes: number;
+  /** Simultaneous active downloads across the mesh (0 = sem limite). */
+  maxActiveJobs?: number;
 }
 
 export interface PairedDevice {
@@ -187,6 +205,16 @@ export function saveSession(s: SessionConfig | null) {
   }
 }
 
+function parseBody<T>(text: string): T {
+  if (!text) return {} as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    // Proxies and older controllers may answer 404/405 with plain text.
+    return { message: text.trim().slice(0, 200) } as T;
+  }
+}
+
 export async function smartFetchJson<T>(
   url: string,
   options?: { method?: string; headers?: Record<string, string>; body?: string },
@@ -198,7 +226,7 @@ export async function smartFetchJson<T>(
       headers: options?.headers || {},
       body: options?.body ?? null,
     });
-    const parsed = res.body ? (JSON.parse(res.body) as T) : ({} as T);
+    const parsed = parseBody<T>(res.body);
     return { ok: res.status >= 200 && res.status < 300, status: res.status, data: parsed };
   }
   const res = await fetch(url, {
@@ -207,8 +235,16 @@ export async function smartFetchJson<T>(
     body: options?.body,
   });
   const text = await res.text();
-  const parsed = text ? (JSON.parse(text) as T) : ({} as T);
+  const parsed = parseBody<T>(text);
   return { ok: res.ok, status: res.status, data: parsed };
+}
+
+/** Error raised by ApiClient with the HTTP status, so callers can detect old controllers (404/405). */
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
 }
 
 export class ApiClient {
@@ -235,7 +271,7 @@ export class ApiClient {
       body,
     });
     if (!res.ok) {
-      throw new Error(res.data?.message || res.data?.error || `HTTP ${res.status}`);
+      throw new ApiError(res.data?.message || res.data?.error || `HTTP ${res.status}`, res.status);
     }
     return res.data as T;
   }
@@ -282,6 +318,12 @@ export class ApiClient {
   }
   cancelJob(id: string) {
     return this.request<{ job: JobRecord }>(`/v1/jobs/${id}/cancel`, { method: "POST" });
+  }
+  patchJob(id: string, body: JobPatch) {
+    return this.request<{ job: JobRecord }>(`/v1/jobs/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
   }
   deleteJob(id: string) {
     return this.request<{ ok: boolean }>(`/v1/jobs/${id}`, { method: "DELETE" });
@@ -347,16 +389,18 @@ export class ApiClient {
   }
 }
 
+const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB"];
+const decimalFormat = new Intl.NumberFormat("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+
 export function formatBytes(n: number): string {
   if (!n || n <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
   let idx = 0;
   let val = n;
-  while (val >= 1024 && idx < units.length - 1) {
+  while (val >= 1024 && idx < BYTE_UNITS.length - 1) {
     val /= 1024;
     idx++;
   }
-  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+  return `${idx === 0 ? Math.round(val) : decimalFormat.format(val)} ${BYTE_UNITS[idx]}`;
 }
 
 export function suiteAppLabel(slug?: string): string {
@@ -369,6 +413,10 @@ export function suiteAppLabel(slug?: string): string {
       return "Lume Books";
     case "bau-drive":
       return "Baú Drive";
+    case "revela-photos":
+      return "Revela Photos";
+    case "folio":
+      return "Folio";
     default:
       return slug || "";
   }
