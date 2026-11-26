@@ -75,7 +75,7 @@ export function NodesView({ client, refresh, toast, confirm, nodes, loaded }: Sh
     try {
       inferred ||= new URL(url).hostname.split(".")[0];
     } catch {
-      toast({ tone: "error", message: "Informe o endereço do nó, por exemplo https://rpi.sua-malha.ts.net:4641." });
+      toast({ tone: "error", message: "Informe o endereço do nó, por exemplo https://rpi.example.org:4641." });
       return;
     }
     setBusy(true);
@@ -184,7 +184,7 @@ export function NodesView({ client, refresh, toast, confirm, nodes, loaded }: Sh
           <form className="form-grid" onSubmit={register}>
             <div className="field">
               <label htmlFor="node-url">Endereço do agente</label>
-              <input id="node-url" className="input mono" required placeholder="https://rpi.sua-malha.ts.net:4641" value={url} onChange={(event) => setUrl(event.target.value)} />
+              <input id="node-url" className="input mono" required placeholder="https://rpi.example.org:4641" value={url} onChange={(event) => setUrl(event.target.value)} />
             </div>
             <div className="field">
               <label htmlFor="node-name">Nome</label>
