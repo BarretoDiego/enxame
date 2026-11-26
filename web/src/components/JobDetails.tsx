@@ -249,7 +249,9 @@ export function JobDetails({ job, jobs, nodes, inspection, inspectionError, pend
         <div className="stat"><span className="stat-label"><ArrowDownToLine size={12} aria-hidden="true" /> Download</span><span className="stat-value num">{job.downloadBps > 0 ? `${formatBytes(job.downloadBps)}/s` : "—"}</span></div>
         <div className="stat"><span className="stat-label"><ArrowUpFromLine size={12} aria-hidden="true" /> Upload</span><span className="stat-value num">{job.uploadBps > 0 ? `${formatBytes(job.uploadBps)}/s` : "—"}</span></div>
         <div className="stat"><span className="stat-label">Restante</span><span className="stat-value num">{eta || "—"}</span></div>
-        {torrent && <div className="stat"><span className="stat-label">Pares</span><span className="stat-value num">{job.peers}</span></div>}
+        {torrent && <div className="stat"><span className="stat-label">Pares</span><span className="stat-value num">
+          {!fanout && job.state === "downloading" && job.peers === 0 && job.downloadBps <= 0 ? "Procurando pares…" : job.peers}
+        </span></div>}
         {torrent && (
           <div className="stat stat-wide">
             <span className="stat-label">Taxa de envio</span>

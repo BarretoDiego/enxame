@@ -428,7 +428,7 @@ textarea.input { resize: vertical; line-height: 1.5; }
 .job-grid { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 0 0 12px; }
 .job-head, .job-row {
   display: grid;
-  grid-template-columns: 36px 26px minmax(0, 1fr) 150px 128px 100px 74px 104px 70px;
+  grid-template-columns: 36px 26px minmax(0, 1fr) 112px 112px 112px 66px 104px 70px;
   align-items: center;
   column-gap: 8px;
   padding: 0 10px 0 8px;
@@ -810,13 +810,13 @@ details.advanced summary { cursor: pointer; font-size: 13px; font-weight: 600; c
 
 @media (max-width: 1320px) {
   .app-shell.has-inspector .job-head, .app-shell.has-inspector .job-row {
-    grid-template-columns: 36px 26px minmax(0, 1fr) 120px 100px 96px 64px;
+    grid-template-columns: 36px 26px minmax(0, 1fr) 92px 112px 96px 64px;
   }
   .app-shell.has-inspector .cell-eta, .app-shell.has-inspector .cell-size { display: none; }
 }
 
 @media (max-width: 1100px) {
-  .job-head, .job-row { grid-template-columns: 36px 26px minmax(0, 1fr) 130px 100px 100px 64px; }
+  .job-head, .job-row { grid-template-columns: 36px 26px minmax(0, 1fr) 100px 112px 100px 64px; }
   .cell-eta, .cell-size { display: none; }
   .metric-free { display: none; }
   .app-shell.has-inspector { grid-template-columns: 212px minmax(0, 1fr); }

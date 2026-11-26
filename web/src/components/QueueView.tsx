@@ -166,6 +166,8 @@ const JobRow = memo(function JobRow({ job, node, checked, focused, open, pending
     destinationLabel(job),
     categoryLabel(job.category),
   ].filter(Boolean).join(" · ");
+  const lookingForPeers = !fanout && (job.sourceType === "magnet" || job.sourceType === "torrent")
+    && job.state === "downloading" && job.peers === 0 && job.downloadBps <= 0;
 
   return (
     <div
@@ -212,7 +214,7 @@ const JobRow = memo(function JobRow({ job, node, checked, focused, open, pending
               <span className="sr-only">Prioridade {priorityLabel(priority).toLowerCase()}</span>
             </span>
           )}
-          <span className="job-name">{job.name}</span>
+          <span className="job-name" title={job.name}>{job.name}</span>
         </div>
         <div className="job-sub">
           {node && !node.online && !fanout && <WifiOff size={11} aria-label="Nó offline" className="sub-warn" />}
@@ -242,11 +244,11 @@ const JobRow = memo(function JobRow({ job, node, checked, focused, open, pending
       <div role="gridcell" className="cell-speed num">
         {job.downloadBps > 0 && <span><ArrowDownToLine size={11} aria-label="Download" /> {formatBytes(job.downloadBps)}/s</span>}
         {job.uploadBps > 0 && <span className="up"><ArrowUpFromLine size={11} aria-label="Upload" /> {formatBytes(job.uploadBps)}/s</span>}
-        {job.downloadBps <= 0 && job.uploadBps <= 0 && <span className="muted-cell">—</span>}
+        {job.downloadBps <= 0 && job.uploadBps <= 0 && <span className="muted-cell">{lookingForPeers ? "Procurando pares…" : "—"}</span>}
       </div>
       <div role="gridcell" className="cell-eta num">{eta || <span className="muted-cell">—</span>}</div>
       <div role="gridcell" className="cell-status">
-        <span className={`status-pill tone-${tone}`}>{JOB_STATES[job.state] || job.state}</span>
+        <span className={`status-pill tone-${tone}`} title={lookingForPeers ? "Procurando pares…" : undefined}>{JOB_STATES[job.state] || job.state}</span>
       </div>
       <div role="gridcell" className="cell-actions">
         {toggle && (

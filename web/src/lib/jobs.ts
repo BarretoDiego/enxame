@@ -326,6 +326,14 @@ const DIAGNOSES: Array<{ test: RegExp; diagnosis: Diagnosis }> = [
     },
   },
   {
+    test: /node_at_capacity|node reached maxconcurrent|n[oó] ocupado/i,
+    diagnosis: {
+      title: "Nó ocupado",
+      explanation: "O nó atingiu o limite de downloads simultâneos. Aguarde uma vaga ou escolha outro nó.",
+      actions: [RETRY, { action: "switch-node", label: "Trocar de nó" }, { action: "open-nodes", label: "Ver nós" }],
+    },
+  },
+  {
     test: /node .*offline|offline node|dispatch to .* failed|rejected task|connection refused|no route to host|no such host|unreachable|no online nodes|nenhum n[oó]|assigned node not found/i,
     diagnosis: {
       title: "O nó não respondeu",
