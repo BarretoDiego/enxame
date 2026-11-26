@@ -106,9 +106,53 @@ func (a *Aria2Engine) call(ctx context.Context, method string, params ...any) (j
 		return nil, err
 	}
 	if parsed.Error != nil {
-		return nil, fmt.Errorf("aria2 RPC error %d: %s", parsed.Error.Code, parsed.Error.Message)
+		return nil, &rpcError{Code: parsed.Error.Code, Message: parsed.Error.Message}
 	}
 	return parsed.Result, nil
+}
+
+// rpcError is an error reported by aria2 itself (as opposed to transport errors).
+type rpcError struct {
+	Code    int
+	Message string
+}
+
+func (e *rpcError) Error() string { return fmt.Sprintf("aria2 RPC error %d: %s", e.Code, e.Message) }
+
+// aria2ErrDuplicateDownload is aria2's "InfoHash ... is already registered" exit code.
+const aria2ErrDuplicateDownload = 12
+
+// findGIDInDir returns the GID of a download aria2 still holds in dir. aria2 runs as
+// its own service, so it outlives enxame-node restarts: when the controller
+// re-dispatches a job, its torrent is still registered and adding it again fails.
+// WorkDir is unique per job, so matching on it never adopts another job's download.
+func (a *Aria2Engine) findGIDInDir(ctx context.Context, dir string) (string, bool) {
+	want := filepath.Clean(dir)
+	keys := []string{"gid", "dir", "followedBy"}
+	for _, method := range []string{"aria2.tellActive", "aria2.tellWaiting"} {
+		params := []any{keys}
+		if method == "aria2.tellWaiting" {
+			params = []any{0, 1000, keys}
+		}
+		raw, err := a.call(ctx, method, params...)
+		if err != nil {
+			continue
+		}
+		var list []struct {
+			GID        string   `json:"gid"`
+			Dir        string   `json:"dir"`
+			FollowedBy []string `json:"followedBy"`
+		}
+		if json.Unmarshal(raw, &list) != nil {
+			continue
+		}
+		for _, d := range list {
+			if d.GID != "" && len(d.FollowedBy) == 0 && filepath.Clean(d.Dir) == want {
+				return d.GID, true
+			}
+		}
+	}
+	return "", false
 }
 
 // SetGlobalLimits updates aria2's global download/upload caps dynamically.
@@ -160,12 +204,21 @@ func (a *Aria2Engine) Download(ctx context.Context, req DownloadRequest, onProgr
 	} else {
 		rawGID, err = a.call(ctx, "aria2.addUri", []string{req.SourceURI}, opts)
 	}
-	if err != nil {
-		return DownloadResult{}, err
-	}
 	var gid string
-	if err := json.Unmarshal(rawGID, &gid); err != nil || gid == "" {
-		return DownloadResult{}, errors.New("aria2 returned empty GID")
+	var rpcErr *rpcError
+	switch {
+	case err == nil:
+		if err := json.Unmarshal(rawGID, &gid); err != nil || gid == "" {
+			return DownloadResult{}, errors.New("aria2 returned empty GID")
+		}
+	case errors.As(err, &rpcErr) && rpcErr.Code == aria2ErrDuplicateDownload:
+		existing, ok := a.findGIDInDir(ctx, req.WorkDir)
+		if !ok {
+			return DownloadResult{}, err
+		}
+		gid = existing // resume tracking the transfer aria2 kept running
+	default:
+		return DownloadResult{}, err
 	}
 
 	poll := a.PollPeriod
