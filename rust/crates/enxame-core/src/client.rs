@@ -130,6 +130,16 @@ impl EnxameClient {
                     None => req.send_empty(),
                 }
             }
+            "PATCH" => {
+                let mut req = self.agent.patch(full_url);
+                for (k, v) in headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                match body {
+                    Some(b) => req.send(b),
+                    None => req.send_empty(),
+                }
+            }
             other => {
                 return Err(EnxameError::InvalidInput(format!(
                     "unsupported HTTP method: {other}"
