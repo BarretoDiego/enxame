@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/selfstream-hub/enxame/internal/brand"
@@ -36,6 +37,13 @@ type Config struct {
 	Now              func() time.Time
 	PollInterval     time.Duration
 	NodeOfflineAfter time.Duration
+	// StaleJobAfter is how long an active job may go without updates before the
+	// controller asks its agent whether it still runs it (default: 3x
+	// PollInterval, at least 2 minutes).
+	StaleJobAfter time.Duration
+	// MaxAutoRequeues caps automatic requeues of a job whose node lost it
+	// (default 3); after that the job fails with a readable message.
+	MaxAutoRequeues int
 }
 
 // CreateJobRequest is the API payload for enqueueing a download job.
@@ -57,6 +65,8 @@ type CreateJobRequest struct {
 	MaxUpBps       int64                  `json:"maxUpBps,omitempty"`
 	EstimatedBytes uint64                 `json:"estimatedBytes,omitempty"`
 	RequiredTag    string                 `json:"requiredTag,omitempty"`
+	// Priority: 1 = alta, 0 = normal (default), -1 = baixa. Clamped to [-1, 1].
+	Priority int `json:"priority,omitempty"`
 }
 
 // RegisterNodeRequest registers a paired enxame-node with the controller.
@@ -91,6 +101,11 @@ type Controller struct {
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
+
+	// Queue management (see queue.go).
+	queueMu     sync.Mutex
+	pumpPending atomic.Bool
+	reconciling atomic.Bool
 }
 
 // New constructs a Controller backed by store and pairing server.
@@ -119,6 +134,15 @@ func New(cfg Config, st *store.Store, pairSrv *pairing.Server) (*Controller, err
 	if cfg.NodeOfflineAfter <= 0 {
 		cfg.NodeOfflineAfter = 45 * time.Second
 	}
+	if cfg.StaleJobAfter <= 0 {
+		cfg.StaleJobAfter = 3 * cfg.PollInterval
+		if cfg.StaleJobAfter < minStaleJobAfter {
+			cfg.StaleJobAfter = minStaleJobAfter
+		}
+	}
+	if cfg.MaxAutoRequeues <= 0 {
+		cfg.MaxAutoRequeues = 3
+	}
 
 	c := &Controller{
 		cfg:        cfg,
@@ -138,9 +162,12 @@ func New(cfg Config, st *store.Store, pairSrv *pairing.Server) (*Controller, err
 	return c, nil
 }
 
-// StartBackground launches periodic node health polling and bandwidth schedule enforcement.
+// StartBackground launches periodic node health polling, orphaned-job
+// reconciliation and queue pumping.
 func (c *Controller) StartBackground(ctx context.Context) {
 	go func() {
+		// Dispatch jobs left queued by a previous run as soon as we start.
+		c.pumpQueue()
 		ticker := time.NewTicker(c.cfg.PollInterval)
 		defer ticker.Stop()
 		for {
@@ -151,6 +178,8 @@ func (c *Controller) StartBackground(ctx context.Context) {
 				return
 			case <-ticker.C:
 				c.RefreshAllNodes(ctx)
+				c.ReconcileStaleJobs(ctx)
+				c.pumpQueue()
 			}
 		}
 	}()
@@ -327,6 +356,11 @@ func (c *Controller) HandleNodeHeartbeat(nodeID, bearerToken string, capSnap dom
 		return domain.Node{}, err
 	}
 	c.broadcast("node.updated", node)
+	// Fewer agent tasks than expected usually means the agent restarted and lost them.
+	c.maybeReconcileNode(node.ID, capSnap.ActiveJobs)
+	// Fresh capacity may unblock jobs waiting for this node. Async so the
+	// agent's heartbeat request never waits on dispatches.
+	go c.pumpQueue()
 	return node, nil
 }
 
@@ -615,9 +649,22 @@ func (c *Controller) CreateJob(ctx context.Context, req CreateJobRequest) (domai
 		MaxUpBps:       upBps,
 		EstimatedBytes: req.EstimatedBytes,
 		RequiredTag:    req.RequiredTag,
+		Priority:       domain.ClampPriority(req.Priority),
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
+
+	// The slot decision and the dispatch happen under the queue lock so
+	// concurrent creations/pumps never exceed MaxActiveJobs. The dispatch HTTP
+	// call must outlive the API request that triggered it.
+	dispatchCtx := context.WithoutCancel(ctx)
+	c.lockQueue()
+	defer c.unlockQueue()
+	free, err := c.freeSlotsLocked(settings)
+	if err != nil {
+		return domain.Job{}, nil, err
+	}
+	queuedMsg := queuedLimitMessage(settings.MaxActiveJobs)
 
 	if placement == domain.PlacementFanout && len(selected) > 1 {
 		baseJob.State = domain.JobDispatching
@@ -628,6 +675,7 @@ func (c *Controller) CreateJob(ctx context.Context, req CreateJobRequest) (domai
 		c.broadcast("job.created", baseJob)
 
 		children := make([]domain.Job, 0, len(selected))
+		anyQueued := false
 		for _, node := range selected {
 			child := baseJob
 			child.ID = randomID("job")
@@ -635,19 +683,53 @@ func (c *Controller) CreateJob(ctx context.Context, req CreateJobRequest) (domai
 			child.PlacementMode = domain.PlacementManual
 			child.TargetNodeID = node.ID
 			child.AssignedNodeID = node.ID
+			if free == 0 {
+				child.State = domain.JobQueued
+				if err := c.store.CreateJob(child); err != nil {
+					return baseJob, children, err
+				}
+				_ = c.store.AddJobEvent(child.ID, domain.JobQueued, queuedMsg)
+				c.broadcast("job.created", child)
+				anyQueued = true
+				children = append(children, child)
+				continue
+			}
 			child.State = domain.JobDispatching
 			if err := c.store.CreateJob(child); err != nil {
 				return baseJob, children, err
 			}
 			_ = c.store.AddJobEvent(child.ID, domain.JobDispatching, fmt.Sprintf("Despachado para nó %s", node.Name))
-			c.dispatchToNode(ctx, &child, node, nodes)
+			if c.dispatchToNode(dispatchCtx, &child, node, nodes) == dispatchStarted {
+				free--
+			}
+			if child.State == domain.JobQueued {
+				anyQueued = true
+			}
 			children = append(children, child)
+		}
+		if anyQueued {
+			c.rollupParentJob(baseJob.ID)
+			if fresh, err := c.store.GetJob(baseJob.ID); err == nil {
+				baseJob = fresh
+			}
 		}
 		return baseJob, children, nil
 	}
 
 	chosen := selected[0]
 	baseJob.AssignedNodeID = chosen.ID
+	if free == 0 {
+		baseJob.State = domain.JobQueued
+		if err := c.store.CreateJob(baseJob); err != nil {
+			return domain.Job{}, nil, err
+		}
+		if res.Matched {
+			_ = c.store.AddJobEvent(baseJob.ID, domain.JobQueued, fmt.Sprintf("Regra %q aplicada -> destino %s", res.RuleName, baseJob.DestType))
+		}
+		_ = c.store.AddJobEvent(baseJob.ID, domain.JobQueued, queuedMsg)
+		c.broadcast("job.created", baseJob)
+		return baseJob, nil, nil
+	}
 	baseJob.State = domain.JobDispatching
 	if err := c.store.CreateJob(baseJob); err != nil {
 		return domain.Job{}, nil, err
@@ -658,11 +740,19 @@ func (c *Controller) CreateJob(ctx context.Context, req CreateJobRequest) (domai
 	_ = c.store.AddJobEvent(baseJob.ID, domain.JobDispatching, fmt.Sprintf("Despachado para nó %s", chosen.Name))
 	c.broadcast("job.created", baseJob)
 
-	c.dispatchToNode(ctx, &baseJob, chosen, nodes)
+	c.dispatchToNode(dispatchCtx, &baseJob, chosen, nodes)
 	return baseJob, nil, nil
 }
 
-func (c *Controller) dispatchToNode(ctx context.Context, job *domain.Job, execNode domain.Node, allNodes []domain.Node) {
+type dispatchOutcome int
+
+const (
+	dispatchStarted dispatchOutcome = iota // agent accepted (or demo node)
+	dispatchFailed                         // job marked failed
+	dispatchBusy                           // agent answered 429; job requeued
+)
+
+func (c *Controller) dispatchToNode(ctx context.Context, job *domain.Job, execNode domain.Node, allNodes []domain.Node) dispatchOutcome {
 	// Resolve cross-node transfer target when destType == node or suite_inbox hosted on another node.
 	var targetNodeURL, targetNodeToken string
 	if job.DestType == domain.DestNode && job.DestTarget != "" && job.DestTarget != execNode.ID {
@@ -713,14 +803,14 @@ func (c *Controller) dispatchToNode(ctx context.Context, job *domain.Job, execNo
 		job.Progress = 0.25
 		_ = c.store.UpdateJob(*job)
 		c.broadcast("job.updated", *job)
-		return
+		return dispatchStarted
 	}
 
 	b, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, execNode.BaseURL+"/agent/v1/tasks", bytes.NewReader(b))
 	if err != nil {
 		c.failJob(job, err.Error())
-		return
+		return dispatchFailed
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+execNode.AgentToken)
@@ -728,18 +818,25 @@ func (c *Controller) dispatchToNode(ctx context.Context, job *domain.Job, execNo
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		c.failJob(job, fmt.Sprintf("dispatch to %s failed: %v", execNode.Name, err))
-		return
+		return dispatchFailed
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		// node_at_capacity is backpressure, not a failure: wait for a free slot.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		c.requeueBusy(job, execNode)
+		return dispatchBusy
+	}
 	if resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		c.failJob(job, fmt.Sprintf("node %s rejected task (HTTP %d): %s", execNode.Name, resp.StatusCode, strings.TrimSpace(string(raw))))
-		return
+		return dispatchFailed
 	}
 
 	job.State = domain.JobDownloading
 	_ = c.store.UpdateJob(*job)
 	c.broadcast("job.updated", *job)
+	return dispatchStarted
 }
 
 func (c *Controller) failJob(job *domain.Job, msg string) {
@@ -753,6 +850,7 @@ func (c *Controller) failJob(job *domain.Job, msg string) {
 	if job.ParentJobID != "" {
 		c.rollupParentJob(job.ParentJobID)
 	}
+	c.pumpQueue()
 }
 
 // HandleAgentProgress updates a job from an authenticated node callback.
@@ -771,7 +869,11 @@ func (c *Controller) HandleAgentProgress(jobID, bearerToken string, p domain.Age
 	if !validAgentTok && !validHBTok {
 		return domain.Job{}, errors.New("unauthorized agent progress callback")
 	}
+	return c.applyProgress(job, p)
+}
 
+// applyProgress merges an agent progress snapshot into job and persists it.
+func (c *Controller) applyProgress(job domain.Job, p domain.AgentTaskProgress) (domain.Job, error) {
 	prevState := job.State
 	job.State = p.State
 	if p.Name != "" {
@@ -820,6 +922,11 @@ func (c *Controller) HandleAgentProgress(jobID, bearerToken string, p domain.Age
 	if job.ParentJobID != "" {
 		c.rollupParentJob(job.ParentJobID)
 	}
+	if prevState.IsActive() && !job.State.IsActive() {
+		// A slot was freed (completed, failed, seeding, paused...). Async so an
+		// agent progress callback never waits on dispatches to other nodes.
+		go c.pumpQueue()
+	}
 	return job, nil
 }
 
@@ -837,6 +944,8 @@ func (c *Controller) rollupParentJob(parentID string) {
 	allCompleted := true
 	anyFailed := false
 	anyActive := false
+	anyRunning := false
+	anyQueued := false
 
 	for _, ch := range children {
 		sumProg += ch.Progress
@@ -853,6 +962,12 @@ func (c *Controller) rollupParentJob(parentID string) {
 		if !ch.State.IsTerminal() {
 			anyActive = true
 		}
+		if ch.State.IsActive() || ch.State == domain.JobSeeding {
+			anyRunning = true
+		}
+		if ch.State == domain.JobQueued {
+			anyQueued = true
+		}
 	}
 	parent.Progress = sumProg / float64(len(children))
 	parent.DownloadBps = sumDown
@@ -865,6 +980,8 @@ func (c *Controller) rollupParentJob(parentID string) {
 		parent.CompletedAt = &now
 	} else if !anyActive && anyFailed {
 		parent.State = domain.JobFailed
+	} else if anyQueued && !anyRunning {
+		parent.State = domain.JobQueued
 	} else {
 		parent.State = domain.JobDownloading
 	}
@@ -874,6 +991,8 @@ func (c *Controller) rollupParentJob(parentID string) {
 
 // PauseJob pauses an active job on its assigned node (retaining .part file for resume).
 func (c *Controller) PauseJob(ctx context.Context, jobID string) (domain.Job, error) {
+	c.lockQueue()
+	defer c.unlockQueue()
 	job, err := c.store.GetJob(jobID)
 	if err != nil {
 		return domain.Job{}, err
@@ -891,14 +1010,48 @@ func (c *Controller) PauseJob(ctx context.Context, jobID string) (domain.Job, er
 	}
 	_ = c.store.AddJobEvent(job.ID, domain.JobPaused, "Pausado pelo usuário")
 	c.broadcast("job.updated", job)
+	if job.ParentJobID != "" {
+		c.rollupParentJob(job.ParentJobID)
+	}
+	c.pumpQueue()
 	return job, nil
 }
 
-// ResumeJob resumes a paused or failed job on its assigned (or newly selected) node.
+// ResumeJob resumes a paused or failed job on its assigned (or newly selected)
+// node. When MaxActiveJobs is reached the job goes back to `queued` instead.
 func (c *Controller) ResumeJob(ctx context.Context, jobID string) (domain.Job, error) {
+	c.lockQueue()
+	defer c.unlockQueue()
 	job, err := c.store.GetJob(jobID)
 	if err != nil {
 		return domain.Job{}, err
+	}
+	settings, err := c.store.GetSettings()
+	if err != nil {
+		return domain.Job{}, err
+	}
+	// A manual resume restores the automatic requeue budget.
+	job.RequeueCount = 0
+	if !job.State.IsActive() {
+		free, err := c.freeSlotsLocked(settings)
+		if err != nil {
+			return domain.Job{}, err
+		}
+		if free == 0 {
+			job.ErrorMsg = ""
+			job.State = domain.JobQueued
+			job.DownloadBps = 0
+			job.UploadBps = 0
+			if err := c.store.UpdateJob(job); err != nil {
+				return domain.Job{}, err
+			}
+			_ = c.store.AddJobEvent(job.ID, domain.JobQueued, queuedLimitMessage(settings.MaxActiveJobs))
+			c.broadcast("job.updated", job)
+			if job.ParentJobID != "" {
+				c.rollupParentJob(job.ParentJobID)
+			}
+			return job, nil
+		}
 	}
 	nodes, err := c.store.ListNodes()
 	if err != nil {
@@ -927,12 +1080,17 @@ func (c *Controller) ResumeJob(ctx context.Context, jobID string) (domain.Job, e
 		return domain.Job{}, err
 	}
 	_ = c.store.AddJobEvent(job.ID, domain.JobDispatching, fmt.Sprintf("Retomado no nó %s", execNode.Name))
-	c.dispatchToNode(ctx, &job, execNode, nodes)
+	c.dispatchToNode(context.WithoutCancel(ctx), &job, execNode, nodes)
+	if job.ParentJobID != "" {
+		c.rollupParentJob(job.ParentJobID)
+	}
 	return job, nil
 }
 
 // CancelJob cancels a job and instructs the node to purge temporary files.
 func (c *Controller) CancelJob(ctx context.Context, jobID string) (domain.Job, error) {
+	c.lockQueue()
+	defer c.unlockQueue()
 	job, err := c.store.GetJob(jobID)
 	if err != nil {
 		return domain.Job{}, err
@@ -950,11 +1108,18 @@ func (c *Controller) CancelJob(ctx context.Context, jobID string) (domain.Job, e
 	}
 	_ = c.store.AddJobEvent(job.ID, domain.JobCancelled, "Cancelado e temporários limpos")
 	c.broadcast("job.updated", job)
+	if job.ParentJobID != "" {
+		c.rollupParentJob(job.ParentJobID)
+	}
+	c.pumpQueue()
 	return job, nil
 }
 
 // UpdateSettings saves settings and pushes effective bandwidth caps to all online nodes.
 func (c *Controller) UpdateSettings(ctx context.Context, cfg domain.BandwidthSettings) (domain.BandwidthSettings, error) {
+	if cfg.MaxActiveJobs < 0 || cfg.MaxActiveJobs > domain.MaxActiveJobsLimit {
+		return cfg, invalid("O máximo de downloads simultâneos deve estar entre 0 (sem limite) e %d.", domain.MaxActiveJobsLimit)
+	}
 	if err := c.store.SaveSettings(cfg); err != nil {
 		return cfg, err
 	}
@@ -969,6 +1134,8 @@ func (c *Controller) UpdateSettings(ctx context.Context, cfg domain.BandwidthSet
 		}
 	}
 	c.broadcast("settings.updated", cfg)
+	// A higher (or removed) limit frees slots for queued jobs.
+	c.pumpQueue()
 	return cfg, nil
 }
 

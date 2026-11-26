@@ -131,6 +131,10 @@ func (a *Aria2Engine) Download(ctx context.Context, req DownloadRequest, onProgr
 	opts := map[string]string{
 		"dir":            req.WorkDir,
 		"follow-torrent": "true",
+		// Resume partial files left in WorkDir (same job ID -> same dir) when a
+		// job is re-dispatched after an agent restart, instead of renaming and
+		// starting over.
+		"continue": "true",
 	}
 	if req.Name != "" && req.SourceType == domain.SourceHTTP {
 		opts["out"] = SanitizeFilename(req.Name)

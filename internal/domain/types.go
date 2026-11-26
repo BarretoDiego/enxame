@@ -53,6 +53,53 @@ func (s JobState) IsTerminal() bool {
 	return s == JobCompleted || s == JobFailed || s == JobCancelled
 }
 
+// IsActive reports whether the job occupies one of the controller's
+// simultaneous-download slots (BandwidthSettings.MaxActiveJobs). Seeding,
+// paused, queued and terminal jobs do not count: a seeding torrent has already
+// finished downloading and only uploads, so it never blocks the queue.
+func (s JobState) IsActive() bool {
+	switch s {
+	case JobDispatching, JobDownloading, JobTransferring, JobVerifying:
+		return true
+	}
+	return false
+}
+
+// ActiveJobStates lists the states counted by JobState.IsActive.
+func ActiveJobStates() []JobState {
+	return []JobState{JobDispatching, JobDownloading, JobTransferring, JobVerifying}
+}
+
+// Job priorities, qBittorrent/JDownloader style. Higher values dispatch first.
+const (
+	PriorityLow    = -1
+	PriorityNormal = 0
+	PriorityHigh   = 1
+)
+
+// ClampPriority forces any value into [PriorityLow, PriorityHigh].
+func ClampPriority(p int) int {
+	if p > PriorityHigh {
+		return PriorityHigh
+	}
+	if p < PriorityLow {
+		return PriorityLow
+	}
+	return p
+}
+
+// PriorityLabel returns the pt-BR label used in job events.
+func PriorityLabel(p int) string {
+	switch ClampPriority(p) {
+	case PriorityHigh:
+		return "alta"
+	case PriorityLow:
+		return "baixa"
+	default:
+		return "normal"
+	}
+}
+
 // NodeStatus represents the observed availability of a mesh node agent.
 type NodeStatus string
 
@@ -112,6 +159,7 @@ type Job struct {
 	TorrentB64      string          `json:"torrentB64,omitempty"`
 	Name            string          `json:"name"`
 	Category        string          `json:"category,omitempty"`
+	Priority        int             `json:"priority"` // 1 = alta, 0 = normal, -1 = baixa
 	PlacementMode   PlacementMode   `json:"placementMode"`
 	TargetNodeID    string          `json:"targetNodeId,omitempty"`
 	TargetNodeIDs   []string        `json:"targetNodeIds,omitempty"`
@@ -137,9 +185,12 @@ type Job struct {
 	SHA256          string          `json:"sha256,omitempty"`
 	FinalPath       string          `json:"finalPath,omitempty"`
 	ErrorMsg        string          `json:"errorMsg,omitempty"`
-	CreatedAt       time.Time       `json:"createdAt"`
-	UpdatedAt       time.Time       `json:"updatedAt"`
-	CompletedAt     *time.Time      `json:"completedAt,omitempty"`
+	// RequeueCount counts automatic requeues after a node lost the task
+	// (e.g. agent restart). Internal bookkeeping, not part of the public API.
+	RequeueCount int        `json:"-"`
+	CreatedAt    time.Time  `json:"createdAt"`
+	UpdatedAt    time.Time  `json:"updatedAt"`
+	CompletedAt  *time.Time `json:"completedAt,omitempty"`
 }
 
 // Rule maps incoming jobs to placement and destination policies.
@@ -177,7 +228,13 @@ type BandwidthSettings struct {
 	DefaultDestType   string  `json:"defaultDestType"`
 	DefaultSuiteRoot  string  `json:"defaultSuiteRoot,omitempty"`
 	DiskSafetyMarginB uint64  `json:"diskSafetyMarginBytes"`
+	// MaxActiveJobs caps simultaneous downloads across the mesh (see
+	// JobState.IsActive). 0 = sem limite (default, preserves legacy behaviour).
+	MaxActiveJobs int `json:"maxActiveJobs"`
 }
+
+// MaxActiveJobsLimit is the highest accepted BandwidthSettings.MaxActiveJobs.
+const MaxActiveJobsLimit = 50
 
 // DefaultSettings returns conservative, clean default settings.
 func DefaultSettings() BandwidthSettings {

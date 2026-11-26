@@ -165,8 +165,67 @@ CREATE INDEX IF NOT EXISTS idx_job_events_job_id ON job_events(job_id, id DESC);
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
 	}
+	// Additive column migrations for databases created by older releases.
+	// Each is idempotent: the column is only added when missing.
+	for _, col := range []struct{ table, name, ddl string }{
+		{"jobs", "priority", "INTEGER NOT NULL DEFAULT 0"},
+		{"jobs", "requeue_count", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if err := ensureColumn(db, col.table, col.name, col.ddl); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_jobs_queue ON jobs(state, priority DESC, created_at ASC)`); err != nil {
+		return fmt.Errorf("migrate sqlite queue index: %w", err)
+	}
 	return nil
 }
+
+// ensureColumn adds table.column with ddl when the column does not exist yet.
+func ensureColumn(db *sql.DB, table, column, ddl string) error {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	found := false
+	for rows.Next() {
+		var (
+			cid        int
+			name, typ  string
+			notNull    int
+			dflt       sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &primaryKey); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan %s columns: %w", table, err)
+		}
+		if strings.EqualFold(name, column) {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	_ = rows.Close()
+	if found {
+		return nil
+	}
+	if _, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + ddl); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
+	}
+	return nil
+}
+
+// jobColumns is the canonical column order consumed by scanJob.
+const jobColumns = `id, parent_job_id, source_type, source_uri, torrent_b64, name, category,
+	placement_mode, target_node_id, target_node_ids_json, assigned_node_id,
+	dest_type, dest_target, dest_subpath, suite_app, state,
+	progress, total_bytes, downloaded_bytes, uploaded_bytes, download_bps, upload_bps,
+	peers, seed_ratio, max_seed_ratio, max_down_bps, max_up_bps,
+	estimated_bytes, required_tag, sha256, final_path, error_msg,
+	created_at, updated_at, completed_at, priority, requeue_count`
 
 func formatTime(t time.Time) string {
 	if t.IsZero() {
@@ -357,8 +416,8 @@ func (s *Store) CreateJob(j domain.Job) error {
 			progress, total_bytes, downloaded_bytes, uploaded_bytes, download_bps, upload_bps,
 			peers, seed_ratio, max_seed_ratio, max_down_bps, max_up_bps,
 			estimated_bytes, required_tag, sha256, final_path, error_msg,
-			created_at, updated_at, completed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			created_at, updated_at, completed_at, priority, requeue_count
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		j.ID, j.ParentJobID, string(j.SourceType), j.SourceURI, j.TorrentB64, j.Name, j.Category,
 		string(j.PlacementMode), j.TargetNodeID, string(targetIDsJSON), j.AssignedNodeID,
@@ -367,6 +426,7 @@ func (s *Store) CreateJob(j domain.Job) error {
 		j.Peers, j.SeedRatio, j.MaxSeedRatio, j.MaxDownBps, j.MaxUpBps,
 		int64(j.EstimatedBytes), j.RequiredTag, j.SHA256, j.FinalPath, j.ErrorMsg,
 		formatTime(j.CreatedAt), formatTime(j.UpdatedAt), completedStr,
+		domain.ClampPriority(j.Priority), j.RequeueCount,
 	)
 	return err
 }
@@ -390,7 +450,8 @@ func (s *Store) UpdateJob(j domain.Job) error {
 			state=?, progress=?, total_bytes=?, downloaded_bytes=?, uploaded_bytes=?,
 			download_bps=?, upload_bps=?, peers=?, seed_ratio=?, max_seed_ratio=?,
 			max_down_bps=?, max_up_bps=?, estimated_bytes=?, required_tag=?,
-			sha256=?, final_path=?, error_msg=?, updated_at=?, completed_at=?
+			sha256=?, final_path=?, error_msg=?, updated_at=?, completed_at=?,
+			priority=?, requeue_count=?
 		WHERE id=?
 	`,
 		j.Name, j.Category, string(j.PlacementMode), j.TargetNodeID, string(targetIDsJSON),
@@ -398,7 +459,8 @@ func (s *Store) UpdateJob(j domain.Job) error {
 		string(j.State), j.Progress, j.TotalBytes, j.DownloadedBytes, j.UploadedBytes,
 		j.DownloadBps, j.UploadBps, j.Peers, j.SeedRatio, j.MaxSeedRatio,
 		j.MaxDownBps, j.MaxUpBps, int64(j.EstimatedBytes), j.RequiredTag,
-		j.SHA256, j.FinalPath, j.ErrorMsg, formatTime(j.UpdatedAt), completedStr, j.ID,
+		j.SHA256, j.FinalPath, j.ErrorMsg, formatTime(j.UpdatedAt), completedStr,
+		domain.ClampPriority(j.Priority), j.RequeueCount, j.ID,
 	)
 	if err != nil {
 		return err
@@ -415,14 +477,7 @@ func (s *Store) GetJob(id string) (domain.Job, error) {
 	defer s.mu.RUnlock()
 
 	row := s.db.QueryRow(`
-		SELECT id, parent_job_id, source_type, source_uri, torrent_b64, name, category,
-		       placement_mode, target_node_id, target_node_ids_json, assigned_node_id,
-		       dest_type, dest_target, dest_subpath, suite_app, state,
-		       progress, total_bytes, downloaded_bytes, uploaded_bytes, download_bps, upload_bps,
-		       peers, seed_ratio, max_seed_ratio, max_down_bps, max_up_bps,
-		       estimated_bytes, required_tag, sha256, final_path, error_msg,
-		       created_at, updated_at, completed_at
-		FROM jobs WHERE id = ?
+		SELECT `+jobColumns+` FROM jobs WHERE id = ?
 	`, id)
 	j, err := scanJob(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -446,25 +501,11 @@ func (s *Store) ListJobs(stateFilter string, limit int) ([]domain.Job, error) {
 	)
 	if stateFilter != "" {
 		rows, err = s.db.Query(`
-			SELECT id, parent_job_id, source_type, source_uri, torrent_b64, name, category,
-			       placement_mode, target_node_id, target_node_ids_json, assigned_node_id,
-			       dest_type, dest_target, dest_subpath, suite_app, state,
-			       progress, total_bytes, downloaded_bytes, uploaded_bytes, download_bps, upload_bps,
-			       peers, seed_ratio, max_seed_ratio, max_down_bps, max_up_bps,
-			       estimated_bytes, required_tag, sha256, final_path, error_msg,
-			       created_at, updated_at, completed_at
-			FROM jobs WHERE state = ? ORDER BY created_at DESC LIMIT ?
+			SELECT `+jobColumns+` FROM jobs WHERE state = ? ORDER BY created_at DESC LIMIT ?
 		`, stateFilter, limit)
 	} else {
 		rows, err = s.db.Query(`
-			SELECT id, parent_job_id, source_type, source_uri, torrent_b64, name, category,
-			       placement_mode, target_node_id, target_node_ids_json, assigned_node_id,
-			       dest_type, dest_target, dest_subpath, suite_app, state,
-			       progress, total_bytes, downloaded_bytes, uploaded_bytes, download_bps, upload_bps,
-			       peers, seed_ratio, max_seed_ratio, max_down_bps, max_up_bps,
-			       estimated_bytes, required_tag, sha256, final_path, error_msg,
-			       created_at, updated_at, completed_at
-			FROM jobs ORDER BY created_at DESC LIMIT ?
+			SELECT `+jobColumns+` FROM jobs ORDER BY created_at DESC LIMIT ?
 		`, limit)
 	}
 	if err != nil {
@@ -489,14 +530,7 @@ func (s *Store) ListChildJobs(parentID string) ([]domain.Job, error) {
 	defer s.mu.RUnlock()
 
 	rows, err := s.db.Query(`
-		SELECT id, parent_job_id, source_type, source_uri, torrent_b64, name, category,
-		       placement_mode, target_node_id, target_node_ids_json, assigned_node_id,
-		       dest_type, dest_target, dest_subpath, suite_app, state,
-		       progress, total_bytes, downloaded_bytes, uploaded_bytes, download_bps, upload_bps,
-		       peers, seed_ratio, max_seed_ratio, max_down_bps, max_up_bps,
-		       estimated_bytes, required_tag, sha256, final_path, error_msg,
-		       created_at, updated_at, completed_at
-		FROM jobs WHERE parent_job_id = ? ORDER BY created_at ASC
+		SELECT `+jobColumns+` FROM jobs WHERE parent_job_id = ? ORDER BY created_at ASC
 	`, parentID)
 	if err != nil {
 		return nil, err
@@ -527,6 +561,63 @@ func (s *Store) DeleteJob(id string) (bool, error) {
 	return n > 0, nil
 }
 
+// ListJobsByStates returns jobs in any of states ordered for dispatch
+// (priority DESC, created_at ASC). leafOnly drops fan-out parents, which only
+// aggregate their children and never execute on a node.
+func (s *Store) ListJobsByStates(states []domain.JobState, leafOnly bool) ([]domain.Job, error) {
+	if len(states) == 0 {
+		return []domain.Job{}, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	where, args := stateFilterSQL(states, leafOnly)
+	rows, err := s.db.Query(`SELECT `+jobColumns+` FROM jobs j WHERE `+where+
+		` ORDER BY priority DESC, created_at ASC, id ASC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]domain.Job, 0)
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+// CountJobsByStates counts jobs in any of states (see ListJobsByStates for leafOnly).
+func (s *Store) CountJobsByStates(states []domain.JobState, leafOnly bool) (int, error) {
+	if len(states) == 0 {
+		return 0, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	where, args := stateFilterSQL(states, leafOnly)
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM jobs j WHERE `+where, args...).Scan(&n)
+	return n, err
+}
+
+func stateFilterSQL(states []domain.JobState, leafOnly bool) (string, []any) {
+	marks := make([]string, len(states))
+	args := make([]any, len(states))
+	for i, st := range states {
+		marks[i] = "?"
+		args[i] = string(st)
+	}
+	where := "j.state IN (" + strings.Join(marks, ", ") + ")"
+	if leafOnly {
+		where += " AND NOT EXISTS (SELECT 1 FROM jobs c WHERE c.parent_job_id = j.id)"
+	}
+	return where, args
+}
+
 func scanJob(sc rowScanner) (domain.Job, error) {
 	var j domain.Job
 	var sourceType, placementMode, targetIDsJSON, destType, state, created, updated, completed string
@@ -538,7 +629,7 @@ func scanJob(sc rowScanner) (domain.Job, error) {
 		&j.Progress, &j.TotalBytes, &j.DownloadedBytes, &j.UploadedBytes, &j.DownloadBps, &j.UploadBps,
 		&j.Peers, &j.SeedRatio, &j.MaxSeedRatio, &j.MaxDownBps, &j.MaxUpBps,
 		&estimated, &j.RequiredTag, &j.SHA256, &j.FinalPath, &j.ErrorMsg,
-		&created, &updated, &completed,
+		&created, &updated, &completed, &j.Priority, &j.RequeueCount,
 	); err != nil {
 		return domain.Job{}, err
 	}

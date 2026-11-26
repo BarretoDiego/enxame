@@ -122,6 +122,7 @@ func (c *Controller) buildAPIRouter() http.Handler {
 		auth.Post("/v1/jobs/inspect", c.handleInspectJob)
 		auth.Post("/v1/jobs", c.handleCreateJob)
 		auth.Get("/v1/jobs/{jobID}", c.handleGetJob)
+		auth.Patch("/v1/jobs/{jobID}", c.handlePatchJob)
 		auth.Post("/v1/jobs/{jobID}/pause", c.handlePauseJob)
 		auth.Post("/v1/jobs/{jobID}/resume", c.handleResumeJob)
 		auth.Post("/v1/jobs/{jobID}/cancel", c.handleCancelJob)
@@ -360,9 +361,36 @@ func (c *Controller) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"job": job})
 }
 
+// handlePatchJob edits priority, name, category and per-job limits.
+// Response: {"job": <Job>} (same shape as pause/resume/cancel).
+func (c *Controller) handlePatchJob(w http.ResponseWriter, r *http.Request) {
+	var req UpdateJobRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":   "invalid_json",
+			"message": "Corpo da requisição inválido: envie um objeto JSON.",
+		})
+		return
+	}
+	job, err := c.UpdateJob(r.Context(), chi.URLParam(r, "jobID"), req)
+	if err != nil {
+		var verr *ValidationError
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "Download não encontrado."})
+		case errors.As(err, &verr):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_input", "message": verr.Msg})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"job": job})
+}
+
 func (c *Controller) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 	jobID := chi.URLParam(r, "jobID")
-	ok, err := c.store.DeleteJob(jobID)
+	ok, err := c.DeleteJob(jobID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -371,7 +399,6 @@ func (c *Controller) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
-	c.broadcast("job.deleted", map[string]string{"id": jobID})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -474,6 +501,11 @@ func (c *Controller) handleUpdateSettings(w http.ResponseWriter, r *http.Request
 	}
 	saved, err := c.UpdateSettings(r.Context(), cfg)
 	if err != nil {
+		var verr *ValidationError
+		if errors.As(err, &verr) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_input", "message": verr.Msg})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
