@@ -19,20 +19,24 @@ fn enxame_save_session(session: Option<SessionConfig>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn enxame_http_request(
+async fn enxame_http_request(
     url: String,
     method: String,
     headers: HashMap<String, String>,
     body: Option<String>,
 ) -> Result<RawHttpResponse, String> {
-    let client = EnxameClient::new(SessionConfig {
-        base_url: String::new(),
-        token: String::new(),
-        mode: "paired".to_string(),
-    });
-    client
-        .raw_request(&method, &url, &headers, body.as_deref())
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = EnxameClient::new(SessionConfig {
+            base_url: String::new(),
+            token: String::new(),
+            mode: "paired".to_string(),
+        });
+        client
+            .raw_request(&method, &url, &headers, body.as_deref())
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn dispatch_initial_deep_link(app: &tauri::App) {
