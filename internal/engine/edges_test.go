@@ -106,6 +106,40 @@ func TestTokenBucketCleanupAndSanitize(t *testing.T) {
 	}
 }
 
+func TestHTTPDownloaderReportsFailureToResetPartialFile(t *testing.T) {
+	work := t.TempDir()
+	partPath := filepath.Join(work, "file.bin.part")
+	if err := os.WriteFile(partPath, []byte("partial"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "" {
+			t.Error("unexpected retry after failure to remove the partial file")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if err := os.Remove(partPath); err != nil {
+			t.Error(err)
+		}
+		if err := os.Mkdir(partPath, 0o750); err != nil {
+			t.Error(err)
+		}
+		if err := os.WriteFile(filepath.Join(partPath, "keep"), nil, 0o640); err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+	}))
+	defer server.Close()
+
+	_, err := engine.NewHTTPDownloader(server.Client()).Download(context.Background(), engine.DownloadRequest{
+		JobID: "reset-failure", SourceURI: server.URL + "/file.bin", Name: "file.bin", WorkDir: work,
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "reset partial download") {
+		t.Fatalf("expected a partial-file reset error, got %v", err)
+	}
+}
+
 func TestHTTPDownloaderAndNativeEngineErrorPaths(t *testing.T) {
 	hdl := engine.NewHTTPDownloader(nil)
 

@@ -79,10 +79,11 @@ func (d *HTTPDownloader) Download(ctx context.Context, req DownloadRequest, onPr
 	}
 	defer resp.Body.Close()
 
-	// If server ignored Range (200 instead of 206), restart from 0.
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && existingSize > 0 {
-		_ = os.Remove(partPath)
-		existingSize = 0
+		_ = resp.Body.Close()
+		if err := os.Remove(partPath); err != nil {
+			return DownloadResult{}, fmt.Errorf("reset partial download: %w", err)
+		}
 		return d.Download(ctx, req, onProgress)
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
