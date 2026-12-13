@@ -1,0 +1,58 @@
+[
+  {
+    "file": "downloads-desktop.png",
+    "feature": "Fila de downloads",
+    "platform": "Desktop",
+    "alt": "Fila de downloads do Enxame com torrents, links HTTP e vídeos em andamento, na fila, semeando, concluídos e com erro, com progresso, velocidade e nó de destino",
+    "caption": "Você cola um magnet ou link, acompanha toda a fila da malha e pausa, retoma ou remove downloads em lote."
+  },
+  {
+    "file": "download-detalhe-desktop.png",
+    "feature": "Detalhe do download",
+    "platform": "Desktop",
+    "alt": "Painel lateral com o detalhe de um download: progresso, velocidades, pares, nó e inbox de destino, origem do magnet e linha do tempo de eventos",
+    "caption": "Você abre um download para ver velocidade, pares, onde ele está caindo na malha e a linha do tempo, e pode pausar ou cancelar."
+  },
+  {
+    "file": "novo-download-desktop.png",
+    "feature": "Novo download",
+    "platform": "Desktop",
+    "alt": "Janela Novo download com dois magnets colados, nome, tamanho e categoria detectados automaticamente e o destino sugerido pelas regras",
+    "caption": "Você cola magnets ou links e o Enxame preenche nome, categoria e nó de destino antes de iniciar."
+  },
+  {
+    "file": "nos-desktop.png",
+    "feature": "Nós da malha",
+    "platform": "Desktop",
+    "alt": "Cartões dos nós da malha (HomeLab, Raspberry Pi 5, Mac mini do estúdio e NAS offline) com armazenamento, tarefas, velocidade e motor de download",
+    "caption": "Você vê a saúde e o espaço livre de cada máquina da malha, sonda um nó ou registra um novo."
+  },
+  {
+    "file": "regras-desktop.png",
+    "feature": "Regras de destino",
+    "platform": "Desktop",
+    "alt": "Lista ordenada de regras de destino e atalhos para os apps da Suite (Matinê, Vitrola, Lume Books, Baú Drive)",
+    "caption": "Você define para qual app e nó cada tipo de download vai; a primeira regra que combinar vence."
+  },
+  {
+    "file": "ajustes-desktop.png",
+    "feature": "Ajustes",
+    "platform": "Desktop",
+    "alt": "Ajustes de fila e velocidade, limites por horário e lista de aparelhos pareados",
+    "caption": "Você limita downloads simultâneos e velocidade, agenda limites por horário e gerencia os aparelhos pareados."
+  },
+  {
+    "file": "downloads-mobile.png",
+    "feature": "Fila no celular",
+    "platform": "Celular (PWA)",
+    "alt": "Fila de downloads no celular com campo para colar links, abas de estado e barra de navegação inferior",
+    "caption": "Você acompanha e adiciona downloads da malha pelo celular, instalado como app (PWA)."
+  },
+  {
+    "file": "nos-mobile.png",
+    "feature": "Nós no celular",
+    "platform": "Celular (PWA)",
+    "alt": "Nós da malha no celular, com armazenamento, tarefas e velocidade de cada máquina",
+    "caption": "Você confere de onde está se cada nó da malha está online e quanto espaço tem."
+  }
+]

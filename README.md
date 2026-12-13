@@ -65,6 +65,11 @@ npm run android  # ou npm run ios / eas build --profile preview
 | `aria2` (JSON-RPC opcional) | `--engine=aria2` | DHT/PEX/uTP, FTP, Metalink — para quem quer swarm completo |
 | `yt-dlp` (opcional) | por tipo de fonte | vídeos |
 
+## Capturas de tela da documentação
+
+`scripts/capture-docs.mjs` sobe o controlador real com dados fictícios (`scripts/docs-demo`, diretório temporário e porta livre) e salva os PNGs em `docs/screenshots/`.
+Rode com `PLAYWRIGHT_CORE=<node_modules/playwright-core> CHROMIUM_PATH=<Chromium> node scripts/capture-docs.mjs [nome ...]` (precisa de Go e Node).
+
 ## Testes
 
 ```bash
