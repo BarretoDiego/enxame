@@ -87,8 +87,47 @@ jobs:
           name: enxame-${{ matrix.target }}
           path: dist/enxame-${{ matrix.target }}.*
 
-  release:
+  package-macos-dmg:
+    name: Package macOS DMG
     needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: enxame-macos-arm64
+          path: in
+
+      - name: Build .app bundle and DMG
+        run: |
+          mkdir -p stage/"Enxame.app/Contents/MacOS" stage/"Enxame.app/Contents/Resources"
+          tar -xzf "in/enxame-macos-arm64.tar.gz" -C stage/"Enxame.app/Contents/MacOS"
+          chmod +x stage/"Enxame.app/Contents/MacOS/enxame-server"
+          cat > stage/"Enxame.app/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Enxame</string>
+            <key>CFBundleDisplayName</key><string>Enxame</string>
+            <key>CFBundleIdentifier</key><string>org.selfstream.enxame</string>
+            <key>CFBundleExecutable</key><string>enxame-server</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>1.0.0</string>
+            <key>LSMinimumSystemVersion</key><string>13.0</string>
+          </dict>
+          </plist>
+          PLIST
+          ln -s /Applications stage/Applications
+          mkdir -p out
+          hdiutil create -volname "Enxame" -srcfolder stage -ov -format UDZO "out/enxame-macos.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enxame-macos-dmg
+          path: out/enxame-macos.dmg
+
+  release:
+    needs: [build, package-macos-dmg]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
